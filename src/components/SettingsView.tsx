@@ -1,590 +1,523 @@
-import React, { useMemo, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   TrendingUp,
-  Package,
-  Plus,
-  Trash2,
-  Pencil,
-  X,
+  History,
+  Cloud,
+  MessageCircle,
+  MessageSquare,
+  SlidersHorizontal,
+  ShieldCheck,
+  ChevronRight,
+  ArrowLeft,
   RefreshCw,
   Download,
+  Upload,
   Store,
   Sparkles,
   ChevronDown,
   ChevronUp,
+  Trash2,
+  Globe,
+  Link2,
 } from 'lucide-react';
-import { Bill, Product, ProductType } from '../types';
-import { formatWeight } from '../data/defaultData';
+import {
+  AppDensity,
+  AppLanguage,
+  Bill,
+  Customer,
+  KiranaAppState,
+  Product,
+  SecuritySettings,
+  SettingsSubScreen,
+  SharingPreference,
+} from '../types';
+import { formatDate } from '../data/defaultData';
+import { DEFAULT_SHARE_TEMPLATE } from '../utils/ledgerAccounting';
 import { PWAInstallButton } from './PWAInstallButton';
 import { DeleteWarningModal } from './DeleteWarningModal';
+import { ProfitAnalysisView } from './ProfitAnalysisView';
+import { BusinessHistoryView } from './BusinessHistoryView';
+import { SecuritySettingsView } from './SecuritySettingsView';
 
 interface SettingsViewProps {
+  subScreen: SettingsSubScreen;
+  onSubScreenChange: (screen: SettingsSubScreen) => void;
   shopName: string;
+  sharingPreference: SharingPreference;
+  customShareTemplate: string;
+  cloudServerUrl: string;
+  language: AppLanguage;
+  appearanceDensity: AppDensity;
+  security: SecuritySettings;
   products: Product[];
+  customers: Customer[];
   bills: Bill[];
   pendingSync: number;
+  lastSync: string;
   offline: boolean;
   isSyncing: boolean;
   onUpdateShopName: (name: string) => void;
+  onUpdateSharingPreference: (pref: SharingPreference) => void;
+  onUpdateCustomShareTemplate: (template: string) => void;
+  onUpdateCloudServerUrl: (url: string) => void;
+  onUpdateLanguage: (lang: AppLanguage) => void;
+  onUpdateAppearanceDensity: (density: AppDensity) => void;
+  onUpdateSecurity: (next: SecuritySettings) => void;
+  onLockNow: () => void;
   onReplaySplash: () => void;
-  onSaveProduct: (product: Omit<Product, 'id'>, existingId?: string) => void;
-  onDeleteProduct: (productId: string) => void;
   onSyncNow: () => void;
   onDownloadBackup: () => void;
+  onRestoreBackup: (parsed: KiranaAppState) => void;
   onClearAllData: () => void;
+  onOpenReceipt: (bill: Bill) => void;
   onNotify: (msg: string) => void;
 }
 
-type SettingsSection = 'profit' | 'catalog' | 'store';
-type ProfitPeriod = 'daily' | 'monthly' | 'all';
-
-interface AggregatedItemStat {
-  key: string;
-  name: string;
-  unitLabel: string;
-  qtySold: number;
-  isLoose: boolean;
-  revenue: number;
-  cost: number;
-  profit: number;
-  marginPct: number;
-  billCount: number;
-}
-
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  subScreen,
+  onSubScreenChange,
   shopName,
+  sharingPreference,
+  customShareTemplate,
+  cloudServerUrl,
+  language,
+  appearanceDensity,
+  security,
   products,
+  customers,
   bills,
   pendingSync,
+  lastSync,
   offline,
   isSyncing,
   onUpdateShopName,
+  onUpdateSharingPreference,
+  onUpdateCustomShareTemplate,
+  onUpdateCloudServerUrl,
+  onUpdateLanguage,
+  onUpdateAppearanceDensity,
+  onUpdateSecurity,
+  onLockNow,
   onReplaySplash,
-  onSaveProduct,
-  onDeleteProduct,
   onSyncNow,
   onDownloadBackup,
+  onRestoreBackup,
   onClearAllData,
+  onOpenReceipt,
   onNotify,
 }) => {
-  const [section, setSection] = useState<SettingsSection>('profit');
-  const [period, setPeriod] = useState<ProfitPeriod>('monthly');
   const [shopInput, setShopInput] = useState(shopName);
-
-  // Hidden/collapsed danger zone disclosures (never exposed upfront)
-  const [showModalDelete, setShowModalDelete] = useState(false);
+  const [templateInput, setTemplateInput] = useState(
+    customShareTemplate || DEFAULT_SHARE_TEMPLATE
+  );
+  const [serverUrlInput, setServerUrlInput] = useState(cloudServerUrl || '');
   const [showStoreDanger, setShowStoreDanger] = useState(false);
-  const [pendingDeleteProduct, setPendingDeleteProduct] = useState<Product | null>(null);
   const [pendingClearStore, setPendingClearStore] = useState(false);
+  const restoreFileRef = useRef<HTMLInputElement | null>(null);
 
-  // Add/Edit Product Modal inside Settings Catalog
-  const [modalProduct, setModalProduct] = useState<Product | 'new' | null>(null);
-  const [formName, setFormName] = useState('');
-  const [formType, setFormType] = useState<ProductType>('loose');
-  const [formPrice, setFormPrice] = useState('');
-  const [formCostPrice, setFormCostPrice] = useState('');
-  const [formStock, setFormStock] = useState('');
-  const [formLowLimit, setFormLowLimit] = useState('5');
+  const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !Array.isArray(parsed.products) ||
+        !Array.isArray(parsed.customers) ||
+        !Array.isArray(parsed.bills)
+      ) {
+        onNotify('Invalid backup JSON file');
+        return;
+      }
+      onRestoreBackup(parsed as KiranaAppState);
+    } catch {
+      onNotify('Could not read backup file');
+    }
+  };
 
-  const productById = useMemo(
-    () => new Map(products.map((p) => [p.id, p])),
-    [products]
-  );
-  const productByName = useMemo(
-    () => new Map(products.map((p) => [p.name, p])),
-    [products]
-  );
+  const menuCards: {
+    id: Exclude<SettingsSubScreen, 'menu'>;
+    title: string;
+    subtitle: string;
+    icon: React.ReactNode;
+    iconTone: string;
+  }[] = [
+    {
+      id: 'profit',
+      title: 'Profit & Loss Analysis',
+      subtitle: 'Analyze business performance and profitability.',
+      icon: <TrendingUp className="w-5 h-5" />,
+      iconTone: 'bg-emerald-50 text-emerald-700',
+    },
+    {
+      id: 'history',
+      title: 'Business History',
+      subtitle: 'View all bills and business transactions.',
+      icon: <History className="w-5 h-5" />,
+      iconTone: 'bg-blue-50 text-blue-700',
+    },
+    {
+      id: 'backup',
+      title: 'Offline & Cloud Backup',
+      subtitle: 'Manage synchronization, backup, and restoration.',
+      icon: <Cloud className="w-5 h-5" />,
+      iconTone: 'bg-indigo-50 text-indigo-700',
+    },
+    {
+      id: 'sharing',
+      title: 'Sharing Preferences',
+      subtitle: 'Manage WhatsApp, SMS, and customer messages.',
+      icon: <MessageCircle className="w-5 h-5" />,
+      iconTone: 'bg-emerald-50 text-[#1ebe5d]',
+    },
+    {
+      id: 'security',
+      title: 'Security & App Lock',
+      subtitle: 'Configure PIN lock, biometric authentication, and protection.',
+      icon: <ShieldCheck className="w-5 h-5" />,
+      iconTone: 'bg-rose-50 text-rose-700',
+    },
+    {
+      id: 'preferences',
+      title: 'App Preferences',
+      subtitle: 'Language, appearance, and general application preferences.',
+      icon: <SlidersHorizontal className="w-5 h-5" />,
+      iconTone: 'bg-slate-100 text-slate-700',
+    },
+  ];
 
-  const now = new Date();
-  const isSameDay = (iso: string) => {
-    const d = new Date(iso);
+  const subTitles: Record<Exclude<SettingsSubScreen, 'menu'>, string> = {
+    profit: 'Profit & Loss Analysis',
+    history: 'Business History',
+    backup: 'Offline & Cloud Backup',
+    sharing: 'Sharing Preferences',
+    security: 'Security & App Lock',
+    preferences: 'App Preferences',
+  };
+
+  if (subScreen === 'menu') {
     return (
-      d.getFullYear() === now.getFullYear() &&
-      d.getMonth() === now.getMonth() &&
-      d.getDate() === now.getDate()
-    );
-  };
-  const isSameMonth = (iso: string) => {
-    const d = new Date(iso);
-    return (
-      d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()
-    );
-  };
-
-  const computePeriodStats = (filteredBills: Bill[]) => {
-    let revenue = 0;
-    let cost = 0;
-    let profit = 0;
-
-    filteredBills.forEach((b) => {
-      b.items.forEach((item) => {
-        const matched =
-          (item.productId ? productById.get(item.productId) : undefined) ||
-          productByName.get(item.name);
-        const qty =
-          typeof item.qty === 'number' && item.qty > 0
-            ? item.qty
-            : item.rate > 0
-              ? item.total / item.rate
-              : 1;
-        const unitCost =
-          typeof item.costPrice === 'number'
-            ? item.costPrice
-            : matched
-              ? matched.costPrice
-              : Math.round(item.rate * 0.88);
-        const itemCost = unitCost * qty;
-        const itemProfit =
-          typeof item.profit === 'number'
-            ? item.profit
-            : Math.round(item.total - itemCost);
-
-        revenue += item.total;
-        cost += itemCost;
-        profit += itemProfit;
-      });
-    });
-
-    const marginPct = revenue > 0 ? (profit / revenue) * 100 : 0;
-    return {
-      billCount: filteredBills.length,
-      revenue: Math.round(revenue),
-      cost: Math.round(cost),
-      profit: Math.round(profit),
-      marginPct,
-    };
-  };
-
-  const dailyBills = useMemo(() => bills.filter((b) => isSameDay(b.date)), [bills]);
-  const monthlyBills = useMemo(() => bills.filter((b) => isSameMonth(b.date)), [bills]);
-
-  const dailyStats = useMemo(
-    () => computePeriodStats(dailyBills),
-    [dailyBills, productById, productByName]
-  );
-  const monthlyStats = useMemo(
-    () => computePeriodStats(monthlyBills),
-    [monthlyBills, productById, productByName]
-  );
-
-  const topMarginItems: AggregatedItemStat[] = useMemo(() => {
-    const sourceBills =
-      period === 'daily' ? dailyBills : period === 'monthly' ? monthlyBills : bills;
-    const map = new Map<string, AggregatedItemStat>();
-
-    sourceBills.forEach((b) => {
-      b.items.forEach((item) => {
-        const matched =
-          (item.productId ? productById.get(item.productId) : undefined) ||
-          productByName.get(item.name);
-        const isLoose = (item.type || matched?.type) === 'loose';
-        const qty =
-          typeof item.qty === 'number' && item.qty > 0
-            ? item.qty
-            : item.rate > 0
-              ? item.total / item.rate
-              : 1;
-        const unitCost =
-          typeof item.costPrice === 'number'
-            ? item.costPrice
-            : matched
-              ? matched.costPrice
-              : Math.round(item.rate * 0.88);
-        const itemCost = unitCost * qty;
-        const itemProfit =
-          typeof item.profit === 'number'
-            ? item.profit
-            : Math.round(item.total - itemCost);
-
-        const key = item.productId || item.name;
-        const existing = map.get(key);
-        if (existing) {
-          existing.qtySold += qty;
-          existing.revenue += item.total;
-          existing.cost += itemCost;
-          existing.profit += itemProfit;
-          existing.billCount += 1;
-        } else {
-          map.set(key, {
-            key,
-            name: item.name,
-            unitLabel: isLoose ? 'Per KG' : 'Per Item',
-            qtySold: qty,
-            isLoose,
-            revenue: item.total,
-            cost: itemCost,
-            profit: itemProfit,
-            marginPct: 0,
-            billCount: 1,
-          });
-        }
-      });
-    });
-
-    return Array.from(map.values())
-      .map((entry) => ({
-        ...entry,
-        revenue: Math.round(entry.revenue),
-        cost: Math.round(entry.cost),
-        profit: Math.round(entry.profit),
-        marginPct: entry.revenue > 0 ? (entry.profit / entry.revenue) * 100 : 0,
-      }))
-      .sort((a, b) => b.marginPct - a.marginPct || b.profit - a.profit);
-  }, [period, dailyBills, monthlyBills, bills, productById, productByName]);
-
-  const openProductModal = (p: Product | 'new') => {
-    setModalProduct(p);
-    setShowModalDelete(false);
-    if (p === 'new') {
-      setFormName('');
-      setFormType('loose');
-      setFormPrice('');
-      setFormCostPrice('');
-      setFormStock('');
-      setFormLowLimit('5');
-    } else {
-      setFormName(p.name);
-      setFormType(p.type);
-      setFormPrice(String(p.price));
-      setFormCostPrice(String(p.costPrice));
-      setFormStock(String(p.stock));
-      setFormLowLimit(String(p.lowLimit));
-    }
-  };
-
-  const handleSaveCatalogProduct = (e: React.FormEvent) => {
-    e.preventDefault();
-    const price = parseFloat(formPrice) || 0;
-    const costPrice = formCostPrice.trim() === '' ? 0 : parseFloat(formCostPrice);
-    const stock = parseFloat(formStock) || 0;
-    const lowLimit = parseFloat(formLowLimit) || 5;
-
-    if (!formName.trim() || price <= 0) {
-      onNotify('Enter product name and valid selling price');
-      return;
-    }
-    if (Number.isNaN(costPrice) || costPrice < 0) {
-      onNotify('Enter valid cost price');
-      return;
-    }
-
-    onSaveProduct(
-      {
-        name: formName.trim(),
-        type: formType,
-        price,
-        costPrice,
-        stock: Math.max(0, stock),
-        lowLimit: Math.max(0, lowLimit),
-      },
-      modalProduct && modalProduct !== 'new' ? modalProduct.id : undefined
-    );
-    setModalProduct(null);
-  };
-
-  const parsedSell = parseFloat(formPrice) || 0;
-  const parsedCost = parseFloat(formCostPrice) || 0;
-  const previewUnitProfit = parsedSell - parsedCost;
-  const previewMargin = parsedSell > 0 ? (previewUnitProfit / parsedSell) * 100 : 0;
-  const unitText = formType === 'loose' ? 'KG' : 'Item';
-
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="space-y-4">
         <div>
-          <h2 className="text-xl font-extrabold text-slate-900">
-            Settings & Profit Analysis
-          </h2>
+          <h2 className="text-xl font-extrabold text-slate-900">Settings</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Dedicated owner view · Separated from daily POS billing
+            {language === 'ur'
+              ? 'کاروباری رپورٹس، بیک اپ، شیئرنگ اور ایپ سیٹنگز'
+              : 'Analytics, complete history, backup, sharing, security & preferences'}
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl self-start overflow-x-auto max-w-full">
-          <button
-            type="button"
-            onClick={() => setSection('profit')}
-            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
-              section === 'profit'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <TrendingUp className="w-3.5 h-3.5" />
-            <span>Profit Analysis</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('catalog')}
-            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
-              section === 'catalog'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Package className="w-3.5 h-3.5" />
-            <span>Products ({products.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('store')}
-            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
-              section === 'store'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Store className="w-3.5 h-3.5" />
-            <span>Store & App</span>
-          </button>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {menuCards.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSubScreenChange(item.id)}
+              className="w-full text-left bg-white border border-slate-200 hover:border-emerald-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div
+                  className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${item.iconTone}`}
+                >
+                  {item.icon}
+                </div>
+                <div className="min-w-0">
+                  <div className="font-bold text-sm sm:text-base text-slate-900 truncate">
+                    {item.title}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5 line-clamp-2">
+                    {item.subtitle}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => onSubScreenChange('menu')}
+          aria-label="Back to Settings"
+          className="min-h-[42px] min-w-[42px] rounded-xl bg-white border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-700 transition-colors"
+        >
+          <ArrowLeft className="w-4 h-4" />
+        </button>
+        <div>
+          <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
+            {subTitles[subScreen]}
+          </h2>
+          <p className="text-xs text-slate-500">Settings &rsaquo; {subTitles[subScreen]}</p>
         </div>
       </div>
 
-      {section === 'profit' && (
+      {subScreen === 'profit' && <ProfitAnalysisView products={products} bills={bills} />}
+
+      {subScreen === 'history' && (
+        <BusinessHistoryView
+          bills={bills}
+          customers={customers}
+          onOpenReceipt={onOpenReceipt}
+          compact={appearanceDensity === 'compact'}
+        />
+      )}
+
+      {subScreen === 'backup' && (
         <div className="space-y-5">
-          {/* Daily & Monthly Profit Summary */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Daily Profit (Today)
-                </span>
-                <span className="text-xs font-semibold text-slate-500 tabular-nums">
-                  {dailyStats.billCount} {dailyStats.billCount === 1 ? 'bill' : 'bills'}
-                </span>
-              </div>
-              <div className="text-3xl font-extrabold text-emerald-700 tabular-nums mt-2">
-                Rs. {dailyStats.profit.toLocaleString()}
-              </div>
-              <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-3 gap-2 text-xs">
-                <div>
-                  <span className="block text-slate-400">Sales</span>
-                  <span className="font-bold text-slate-900 tabular-nums">
-                    Rs. {dailyStats.revenue.toLocaleString()}
-                  </span>
-                </div>
-                <div>
-                  <span className="block text-slate-400">Cost</span>
-                  <span className="font-bold text-slate-700 tabular-nums">
-                    Rs. {dailyStats.cost.toLocaleString()}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="block text-slate-400">Margin</span>
-                  <span className="font-bold text-emerald-700 tabular-nums">
-                    {dailyStats.marginPct.toFixed(1)}%
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Monthly Profit (This Month)
-                </span>
-                <span className="text-xs font-semibold text-slate-500 tabular-nums">
-                  {monthlyStats.billCount} {monthlyStats.billCount === 1 ? 'bill' : 'bills'}
-                </span>
-              </div>
-              <div className="text-3xl font-extrabold text-emerald-700 tabular-nums mt-2">
-                Rs. {monthlyStats.profit.toLocaleString()}
-              </div>
-              <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-3 gap-2 text-xs">
-                <div>
-                  <span className="block text-slate-400">Sales</span>
-                  <span className="font-bold text-slate-900 tabular-nums">
-                    Rs. {monthlyStats.revenue.toLocaleString()}
-                  </span>
-                </div>
-                <div>
-                  <span className="block text-slate-400">Cost</span>
-                  <span className="font-bold text-slate-700 tabular-nums">
-                    Rs. {monthlyStats.cost.toLocaleString()}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="block text-slate-400">Margin</span>
-                  <span className="font-bold text-emerald-700 tabular-nums">
-                    {monthlyStats.marginPct.toFixed(1)}%
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Top-Selling Items by Profit Margin */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Top-Selling Items by Profit Margin
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Ranked by profit margin percentage across completed sales
-                </p>
-              </div>
-
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl self-start">
-                {(
-                  [
-                    { id: 'daily', label: 'Daily' },
-                    { id: 'monthly', label: 'Monthly' },
-                    { id: 'all', label: 'All Time' },
-                  ] as { id: ProfitPeriod; label: string }[]
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setPeriod(tab.id)}
-                    className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      period === tab.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Offline &amp; Cloud Backup Status
+              </h3>
+              <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="block text-slate-500">Connection Status</span>
+                  <span
+                    className={`font-bold mt-0.5 block ${
+                      offline ? 'text-amber-700' : 'text-emerald-700'
                     }`}
                   >
-                    {tab.label}
-                  </button>
-                ))}
+                    {offline ? 'Offline (Local Storage)' : 'Online'}
+                  </span>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="block text-slate-500">Pending Sync Count</span>
+                  <span className="font-bold text-slate-900 tabular-nums mt-0.5 block">
+                    {pendingSync}
+                  </span>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="block text-slate-500">Last Successful Sync</span>
+                  <span className="font-bold text-slate-900 tabular-nums mt-0.5 block">
+                    {formatDate(lastSync) || 'Not synced yet'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-4">
+                <button
+                  type="button"
+                  onClick={onSyncNow}
+                  disabled={isSyncing}
+                  className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isSyncing ? 'Syncing...' : 'Sync Backup Now'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onDownloadBackup}
+                  className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download JSON Backup</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => restoreFileRef.current?.click()}
+                  className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Restore Backup</span>
+                </button>
+                <input
+                  ref={restoreFileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleRestoreFileChange}
+                  className="hidden"
+                />
               </div>
             </div>
 
-            {topMarginItems.length === 0 ? (
-              <div className="py-8 text-center text-sm text-slate-500">
-                No sales recorded in this period yet. Profit analysis updates automatically after your first bill.
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onUpdateCloudServerUrl(serverUrlInput.trim());
+              }}
+              className="pt-3 border-t border-slate-100 space-y-2"
+            >
+              <label htmlFor="cloud-server-url" className="block text-xs font-semibold text-slate-700">
+                Live Portal &amp; Cloud Sync Server URL (Optional for Web, Needed on Mobile APK)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Globe className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="cloud-server-url"
+                    type="url"
+                    value={serverUrlInput}
+                    onChange={(e) => setServerUrlInput(e.target.value)}
+                    placeholder="https://your-khatapos-server.com"
+                    className="w-full min-h-[42px] pl-10 pr-3.5 py-2 text-xs border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="min-h-[42px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-xl whitespace-nowrap"
+                >
+                  Save Server URL
+                </button>
               </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {topMarginItems.map((item, idx) => {
-                  const isTop = idx < 3;
-                  return (
-                    <div
-                      key={item.key}
-                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div className="flex items-start gap-3 min-w-0">
-                        <span
-                          className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-extrabold tabular-nums shrink-0 ${
-                            isTop
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-bold text-sm text-slate-900 truncate">
-                            {item.name}
-                          </div>
-                          <div className="text-xs text-slate-500 tabular-nums mt-0.5">
-                            {item.unitLabel} <span aria-hidden="true">·</span> Sold:{' '}
-                            {item.isLoose
-                              ? formatWeight(item.qtySold)
-                              : `${Number(item.qtySold.toFixed(1))} pcs`}{' '}
-                            <span aria-hidden="true">·</span> Sales Rs. {item.revenue.toLocaleString()}
-                          </div>
-                        </div>
-                      </div>
+            </form>
 
-                      <div className="flex items-center justify-between sm:justify-end gap-5 pl-10 sm:pl-0 shrink-0 tabular-nums">
-                        <div className="text-left sm:text-right">
-                          <span className="block text-[11px] text-slate-400">Profit Earned</span>
-                          <span className="text-sm font-extrabold text-emerald-700">
-                            Rs. {item.profit.toLocaleString()}
-                          </span>
-                        </div>
-                        <div className="text-right min-w-[68px]">
-                          <span className="block text-[11px] text-slate-400">Margin</span>
-                          <span
-                            className={`text-sm font-extrabold ${
-                              isTop ? 'text-emerald-700' : 'text-slate-900'
-                            }`}
-                          >
-                            {item.marginPct.toFixed(1)}%
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <div className="pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowStoreDanger((prev) => !prev)}
+                className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+              >
+                <span>Advanced / Erase Store Data</span>
+                {showStoreDanger ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </button>
+
+              {showStoreDanger && (
+                <div className="mt-2 p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-rose-900">
+                    Permanently erase all products, customers, Khata records, and bills from this device.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPendingClearStore(true)}
+                    className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Erase All Data...</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {section === 'catalog' && (
+      {subScreen === 'sharing' && (
         <div className="space-y-5">
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Manage Products (Per KG / Per Item)
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Add items or edit cost & selling rates. Removal is safely tucked inside Edit.
-                </p>
-              </div>
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 uppercase tracking-tight">
+                CUSTOMER SHARING PREFERENCES
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Choose the default channel used when sharing a customer's personal Khata ledger
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
-                onClick={() => openProductModal('new')}
-                className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                onClick={() => onUpdateSharingPreference('whatsapp')}
+                aria-pressed={sharingPreference === 'whatsapp'}
+                className={`p-3.5 rounded-2xl border text-left flex items-start gap-3 transition-all ${
+                  sharingPreference === 'whatsapp'
+                    ? 'border-[#25D366] bg-emerald-50/70 ring-1 ring-[#25D366]'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
               >
-                <Plus className="w-4 h-4" />
-                <span>Add Product</span>
+                <div className="w-9 h-9 rounded-xl bg-[#25D366] text-white flex items-center justify-center shrink-0">
+                  <MessageCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-slate-900">WhatsApp Sharing</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Default sharing method with rich website preview card
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onUpdateSharingPreference('sms')}
+                aria-pressed={sharingPreference === 'sms'}
+                className={`p-3.5 rounded-2xl border text-left flex items-start gap-3 transition-all ${
+                  sharingPreference === 'sms'
+                    ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                  <MessageSquare className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-slate-900">SMS Sharing</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Opens your phone's default SMS messaging app with statement link
+                  </div>
+                </div>
               </button>
             </div>
 
-            {products.length === 0 ? (
-              <div className="py-8 text-center text-sm text-slate-500">
-                No products in catalog yet. Tap "Add Product" to create your first item.
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <label htmlFor="share-msg-template" className="block text-xs font-semibold text-slate-700">
+                Editable Message Template
+              </label>
+              <textarea
+                id="share-msg-template"
+                rows={5}
+                value={templateInput}
+                onChange={(e) => setTemplateInput(e.target.value)}
+                className="w-full p-3 text-xs border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600 leading-relaxed"
+              />
+              <p className="text-[11px] text-slate-500">
+                Placeholders: <code>{'{customerName}'}</code>, <code>{'{businessName}'}</code>,{' '}
+                <code>{'{balance}'}</code>, <code>{'{ledgerLink}'}</code>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onUpdateCustomShareTemplate(templateInput.trim())}
+                  className="min-h-[40px] px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl transition-colors"
+                >
+                  Save Message Template
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTemplateInput(DEFAULT_SHARE_TEMPLATE);
+                    onUpdateCustomShareTemplate('');
+                  }}
+                  className="min-h-[40px] px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-colors"
+                >
+                  Reset Default
+                </button>
               </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {products.map((p) => {
-                  const isLoose = p.type === 'loose';
-                  const unitProfit = p.price - p.costPrice;
-                  const marginPct = p.price > 0 ? (unitProfit / p.price) * 100 : 0;
+            </div>
 
-                  return (
-                    <div
-                      key={p.id}
-                      className="py-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm text-slate-900 truncate">
-                          {p.name}
-                        </div>
-                        <div className="text-xs text-slate-500 tabular-nums mt-0.5">
-                          {isLoose ? 'Per KG' : 'Per Item'} <span aria-hidden="true">·</span> Cost: Rs.{' '}
-                          {p.costPrice} <span aria-hidden="true">·</span> Sale: Rs. {p.price}{' '}
-                          <span aria-hidden="true">·</span>{' '}
-                          <span className="text-emerald-700 font-semibold">
-                            Margin: Rs. {unitProfit} ({marginPct.toFixed(1)}%)
-                          </span>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => openProductModal(p)}
-                        className="min-h-[40px] px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shrink-0"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Edit</span>
-                      </button>
-                    </div>
-                  );
-                })}
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex items-start gap-3">
+              <Link2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="text-xs text-slate-600 leading-relaxed">
+                <strong className="text-slate-900">Customer Ledger Link Sharing:</strong> Every customer gets a private read-only web link showing their top Customer View summary and complete ledger. Manage or revoke individual customer links anytime from Khata &rarr; Customer Settings.
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}
 
-      {section === 'store' && (
+      {subScreen === 'security' && (
+        <SecuritySettingsView
+          security={security}
+          onUpdateSecurity={onUpdateSecurity}
+          onLockNow={onLockNow}
+          onNotify={onNotify}
+        />
+      )}
+
+      {subScreen === 'preferences' && (
         <div className="space-y-5">
-          {/* Store Identity (Optional) & App Install */}
+          {/* Business Identity */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -595,10 +528,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
                 <div>
                   <h3 className="text-base font-bold text-slate-900">
-                    Store Name & App Install
+                    Store Name &amp; App Install
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Shop name is optional — leave blank to display KhataPOS on receipts & header
+                    Shop name is optional — leave blank to display KhataPOS on receipts &amp; header
                   </p>
                 </div>
               </div>
@@ -656,273 +589,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </form>
           </div>
 
-          {/* System Backup & Hidden Danger Zone */}
+          {/* Language & Appearance Preferences */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Store Data & Backup</h3>
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                {offline ? 'Offline Mode' : 'Online'} <span aria-hidden="true">·</span> Pending Sync:{' '}
-                {pendingSync}
+              <h3 className="text-base font-bold text-slate-900">Language &amp; Appearance</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Customize owner interface labels and list spacing
               </p>
-              <div className="flex flex-wrap gap-2.5 mt-4">
-                <button
-                  type="button"
-                  onClick={onSyncNow}
-                  disabled={isSyncing}
-                  className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>{isSyncing ? 'Syncing...' : 'Sync Backup'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onDownloadBackup}
-                  className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download JSON</span>
-                </button>
-              </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setShowStoreDanger((prev) => !prev)}
-                className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
-              >
-                <span>Advanced / Erase Store Data</span>
-                {showStoreDanger ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-              </button>
-
-              {showStoreDanger && (
-                <div className="mt-2 p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs text-rose-900">
-                    Permanently erase all products, customers, Khata records, and bills from this device.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setPendingClearStore(true)}
-                    className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Erase All Data...</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal for Adding/Editing Product inside Settings */}
-      {modalProduct && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/50 backdrop-blur-xs"
-          onClick={() => setModalProduct(null)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-2xl max-h-[92dvh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold text-slate-900">
-                {modalProduct === 'new' ? 'Add New Product' : 'Edit Product'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModalProduct(null)}
-                aria-label="Close"
-                className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveCatalogProduct} className="space-y-3.5">
+            <div className="space-y-3">
               <div>
-                <label htmlFor="cat-prod-name" className="block text-xs font-semibold text-slate-600 mb-1">
-                  Product Name
-                </label>
-                <input
-                  id="cat-prod-name"
-                  type="text"
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder="e.g. Besan (Gram Flour)"
-                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-
-              <div>
-                <span className="block text-xs font-semibold text-slate-600 mb-1">
-                  Pricing Unit
+                <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  App Language Labels
                 </span>
-                <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setFormType('loose')}
-                    className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all ${
-                      formType === 'loose'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                    onClick={() => onUpdateLanguage('en')}
+                    className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      language === 'en'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    Per KG (Loose)
+                    English (Default)
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFormType('packed')}
-                    className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all ${
-                      formType === 'packed'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                    onClick={() => onUpdateLanguage('ur')}
+                    className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      language === 'ur'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    Per Item (Packed)
+                    English + Urdu Labels
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="cat-prod-price" className="block text-xs font-semibold text-slate-600 mb-1">
-                    Selling Rate (Rs. / {unitText})
-                  </label>
-                  <input
-                    id="cat-prod-price"
-                    type="number"
-                    step="any"
-                    value={formPrice}
-                    onChange={(e) => setFormPrice(e.target.value)}
-                    placeholder="220"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cat-prod-cost" className="block text-xs font-semibold text-slate-600 mb-1">
-                    Cost Price (Rs. / {unitText})
-                  </label>
-                  <input
-                    id="cat-prod-cost"
-                    type="number"
-                    step="any"
-                    value={formCostPrice}
-                    onChange={(e) => setFormCostPrice(e.target.value)}
-                    placeholder="190"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              {parsedSell > 0 && (
-                <div className="flex items-center justify-between px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-                  <span className="text-slate-600 font-medium">
-                    Profit per {unitText}
-                  </span>
-                  <span
-                    className={`font-bold tabular-nums ${
-                      previewUnitProfit >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                    }`}
-                  >
-                    Rs. {previewUnitProfit.toFixed(0)} ({previewMargin.toFixed(1)}%)
-                  </span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="cat-prod-stock" className="block text-xs font-semibold text-slate-600 mb-1">
-                    Stock ({formType === 'loose' ? 'KG' : 'Pcs'})
-                  </label>
-                  <input
-                    id="cat-prod-stock"
-                    type="number"
-                    step="any"
-                    value={formStock}
-                    onChange={(e) => setFormStock(e.target.value)}
-                    placeholder="20"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cat-prod-low" className="block text-xs font-semibold text-slate-600 mb-1">
-                    Low Alert ({formType === 'loose' ? 'KG' : 'Pcs'})
-                  </label>
-                  <input
-                    id="cat-prod-low"
-                    type="number"
-                    step="any"
-                    value={formLowLimit}
-                    onChange={(e) => setFormLowLimit(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm rounded-xl transition-colors"
-              >
-                {modalProduct === 'new' ? 'Save New Product' : 'Save Changes'}
-              </button>
-
-              {modalProduct !== 'new' && (
-                <div className="pt-3 border-t border-slate-100">
+              <div>
+                <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Display Density
+                </span>
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowModalDelete((prev) => !prev)}
-                    className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+                    onClick={() => onUpdateAppearanceDensity('comfortable')}
+                    className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      appearanceDensity === 'comfortable'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
                   >
-                    <span>Advanced / Remove Product</span>
-                    {showModalDelete ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
+                    Comfortable (Standard)
                   </button>
-
-                  {showModalDelete && (
-                    <div className="mt-2 p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
-                      <p className="text-[11px] text-rose-800 mb-2">
-                        Removing a product takes it out of your active POS billing and catalog.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setPendingDeleteProduct(modalProduct)}
-                        className="w-full min-h-[40px] bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-lg flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Remove Product...</span>
-                      </button>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => onUpdateAppearanceDensity('compact')}
+                    className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      appearanceDensity === 'compact'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Compact Lists
+                  </button>
                 </div>
-              )}
-            </form>
+              </div>
+            </div>
           </div>
         </div>
-      )}
-
-      {pendingDeleteProduct && (
-        <DeleteWarningModal
-          title={`Delete "${pendingDeleteProduct.name}"?`}
-          warningMessage={`You are about to permanently remove "${pendingDeleteProduct.name}" from your store catalog and POS billing. Past sales history will remain intact.`}
-          confirmLabel="Delete Product"
-          onCancel={() => setPendingDeleteProduct(null)}
-          onConfirm={() => {
-            onDeleteProduct(pendingDeleteProduct.id);
-            setPendingDeleteProduct(null);
-            setModalProduct(null);
-          }}
-        />
       )}
 
       {pendingClearStore && (

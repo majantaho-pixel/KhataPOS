@@ -1,4 +1,5 @@
-import { KiranaAppState } from '../types';
+import { KiranaAppState } from '../types.ts';
+import { computeLedgerAccounting } from '../utils/ledgerAccounting.ts';
 
 export const STORAGE_KEY = 'khatapos_live_v2';
 export const LEGACY_STORAGE_KEY = 'kirana_pos_prototype_v1';
@@ -12,6 +13,20 @@ const DEMO_BILL_IDS = new Set(['B-1001', 'B-1002']);
 export function createEmptyStoreState(): KiranaAppState {
   return {
     shopName: '',
+    sharingPreference: 'whatsapp',
+    customShareTemplate: '',
+    cloudServerUrl: '',
+    language: 'en',
+    appearanceDensity: 'comfortable',
+    security: {
+      pinHash: null,
+      biometricEnabled: false,
+      webCredentialId: null,
+      appLockEnabled: false,
+      recoveryCodeHash: null,
+      failedAttempts: 0,
+      lockoutUntil: 0,
+    },
     products: [],
     customers: [],
     bills: [],
@@ -48,10 +63,40 @@ export function normalizeKiranaState(
         : Math.round(p.price * 0.88),
   }));
 
+  const customers = filteredCustomers.map((c) => {
+    const ledger = Array.isArray(c.ledger) ? c.ledger : [];
+    const acc = computeLedgerAccounting(ledger);
+    return {
+      ...c,
+      phone: typeof c.phone === 'string' ? c.phone : '',
+      ledger,
+      balance: acc.netBalance,
+    };
+  });
+
   const productByName = new Map(products.map((p) => [p.name, p]));
   const productById = new Map(products.map((p) => [p.id, p]));
 
+  const seenBillIds = new Set<string>();
+  let maxBillNumber = 1000;
+  for (const b of filteredBills) {
+    const match = /^B-(\d+)$/.exec(String(b.id || ''));
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxBillNumber) maxBillNumber = n;
+    }
+  }
+
   const bills = filteredBills.map((b) => {
+    let uniqueId = String(b.id || '').trim();
+    if (!uniqueId || seenBillIds.has(uniqueId)) {
+      do {
+        maxBillNumber += 1;
+        uniqueId = `B-${maxBillNumber}`;
+      } while (seenBillIds.has(uniqueId));
+    }
+    seenBillIds.add(uniqueId);
+
     const items = (b.items || []).map((item) => {
       const matched =
         (item.productId ? productById.get(item.productId) : undefined) ||
@@ -87,13 +132,35 @@ export function normalizeKiranaState(
         ? b.totalProfit
         : items.reduce((sum, it) => sum + (it.profit || 0), 0);
 
-    return { ...b, items, totalProfit };
+    return { ...b, id: uniqueId, items, totalProfit };
   });
 
+  const rawSec = raw.security && typeof raw.security === 'object' ? raw.security : {};
+
   return {
+    storeId: typeof raw.storeId === 'string' ? raw.storeId : undefined,
+    syncSecret: typeof raw.syncSecret === 'string' ? raw.syncSecret : undefined,
     shopName: typeof raw.shopName === 'string' ? raw.shopName : '',
+    sharingPreference: raw.sharingPreference === 'sms' ? 'sms' : 'whatsapp',
+    customShareTemplate:
+      typeof raw.customShareTemplate === 'string' ? raw.customShareTemplate : '',
+    cloudServerUrl:
+      typeof raw.cloudServerUrl === 'string' ? raw.cloudServerUrl : '',
+    language: raw.language === 'ur' ? 'ur' : 'en',
+    appearanceDensity: raw.appearanceDensity === 'compact' ? 'compact' : 'comfortable',
+    security: {
+      pinHash: typeof rawSec.pinHash === 'string' ? rawSec.pinHash : null,
+      biometricEnabled: Boolean(rawSec.biometricEnabled),
+      webCredentialId:
+        typeof rawSec.webCredentialId === 'string' ? rawSec.webCredentialId : null,
+      appLockEnabled: Boolean(rawSec.appLockEnabled),
+      recoveryCodeHash:
+        typeof rawSec.recoveryCodeHash === 'string' ? rawSec.recoveryCodeHash : null,
+      failedAttempts: typeof rawSec.failedAttempts === 'number' ? rawSec.failedAttempts : 0,
+      lockoutUntil: typeof rawSec.lockoutUntil === 'number' ? rawSec.lockoutUntil : 0,
+    },
     products,
-    customers: filteredCustomers,
+    customers,
     bills,
     pendingSync: typeof raw.pendingSync === 'number' ? raw.pendingSync : 0,
     lastSync: raw.lastSync || new Date().toISOString(),
@@ -121,4 +188,9 @@ export function formatWaPhone(phone: string): string {
   const digits = String(phone || '').replace(/\D/g, '');
   if (digits.startsWith('03')) return `92${digits.slice(1)}`;
   return digits;
+}
+
+export function isValidPhone(phone: string): boolean {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length >= 7 && digits.length <= 15;
 }

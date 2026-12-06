@@ -1,32 +1,20 @@
 import React from 'react';
-import { RefreshCw, Download, Receipt } from 'lucide-react';
 import { Bill, Customer } from '../types';
-import { formatDate } from '../data/defaultData';
+import { getTotalMarketUdhar } from '../utils/ledgerAccounting';
+import { BusinessHistoryView } from './BusinessHistoryView';
 
 interface RecordsViewProps {
   bills: Bill[];
   customers: Customer[];
-  pendingSync: number;
-  lastSync: string;
-  offline: boolean;
-  isSyncing: boolean;
-  onSyncNow: () => void;
-  onDownloadBackup: () => void;
   onOpenReceipt: (bill: Bill) => void;
-  onOpenSettings: () => void;
+  compact?: boolean;
 }
 
 export const RecordsView: React.FC<RecordsViewProps> = ({
   bills,
   customers,
-  pendingSync,
-  lastSync,
-  offline,
-  isSyncing,
-  onSyncNow,
-  onDownloadBackup,
   onOpenReceipt,
-  onOpenSettings,
+  compact = false,
 }) => {
   const totalSale = bills.reduce((sum, b) => sum + b.total, 0);
   const cashSale = bills
@@ -35,7 +23,7 @@ export const RecordsView: React.FC<RecordsViewProps> = ({
   const udharSale = bills
     .filter((b) => b.paymentMode === 'Udhar')
     .reduce((sum, b) => sum + b.total, 0);
-  const totalDue = customers.reduce((sum, c) => sum + c.balance, 0);
+  const totalDue = getTotalMarketUdhar(customers);
 
   return (
     <div className="space-y-5">
@@ -66,97 +54,12 @@ export const RecordsView: React.FC<RecordsViewProps> = ({
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">Offline & Cloud Backup</h3>
-            <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-              Status:{' '}
-              <span className={offline ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-                {offline ? 'Offline (Local Storage)' : 'Online'}
-              </span>{' '}
-              <span aria-hidden="true">·</span> Pending Sync: <strong>{pendingSync}</strong>{' '}
-              <span aria-hidden="true">·</span> Last Sync: {formatDate(lastSync)}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-4"
-          >
-            Open Profit Analysis & Settings &rarr;
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-4">
-          <button
-            type="button"
-            onClick={onSyncNow}
-            disabled={isSyncing}
-            className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors"
-          >
-            <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? 'Syncing Backup...' : 'Sync Backup Now'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onDownloadBackup}
-            className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors"
-          >
-            <Download className="w-4 h-4" />
-            <span>Download JSON Backup</span>
-          </button>
-        </div>
-      </div>
-
-      <div>
-        <div className="flex items-center justify-between gap-3 mb-3">
-          <h3 className="text-base font-bold text-slate-900">Recent Bills ({bills.length})</h3>
-        </div>
-
-        {bills.length === 0 ? (
-          <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-            No bills recorded yet. Complete a sale in Billing to see receipts here.
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {bills.map((b) => (
-              <button
-                key={b.id}
-                type="button"
-                onClick={() => onOpenReceipt(b)}
-                className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
-                    <Receipt className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="font-bold text-slate-900 truncate">
-                      {b.id} <span aria-hidden="true">·</span> {b.customerName}
-                    </div>
-                    <div className="text-xs text-slate-500 tabular-nums mt-0.5">
-                      {formatDate(b.date)} <span aria-hidden="true">·</span> {b.items.length} items
-                    </div>
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="font-extrabold text-slate-900 tabular-nums">
-                    Rs. {b.total.toLocaleString()}
-                  </div>
-                  <div
-                    className={`text-xs font-semibold ${
-                      b.paymentMode === 'Udhar' ? 'text-rose-600' : 'text-emerald-700'
-                    }`}
-                  >
-                    {b.paymentMode}
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      <BusinessHistoryView
+        bills={bills}
+        customers={customers}
+        onOpenReceipt={onOpenReceipt}
+        compact={compact}
+      />
     </div>
   );
 };

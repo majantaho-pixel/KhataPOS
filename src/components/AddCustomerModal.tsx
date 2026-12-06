@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
+import { isValidPhone } from '../data/defaultData';
 
 interface AddCustomerModalProps {
   onClose: () => void;
@@ -17,11 +18,17 @@ export const AddCustomerModal: React.FC<AddCustomerModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !phone.trim()) {
-      onNotify('Enter customer name and phone number');
+    const trimmedName = name.trim();
+    const trimmedPhone = phone.trim();
+    if (!trimmedName) {
+      onNotify('Enter customer name');
       return;
     }
-    onSave(name.trim(), phone.trim());
+    if (trimmedPhone && !isValidPhone(trimmedPhone)) {
+      onNotify('Enter a valid phone number (7-15 digits) or leave blank');
+      return;
+    }
+    onSave(trimmedName, trimmedPhone);
   };
 
   return (
@@ -67,16 +74,19 @@ export const AddCustomerModal: React.FC<AddCustomerModalProps> = ({
           </div>
           <div>
             <label htmlFor="new-cust-phone" className="block text-xs font-semibold text-slate-600 mb-1.5">
-              WhatsApp Mobile Number
+              Mobile Number <span className="font-normal text-slate-400">(Optional)</span>
             </label>
             <input
               id="new-cust-phone"
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="03001234567"
+              placeholder="03001234567 (Optional)"
               className="w-full min-h-[44px] px-3.5 py-2.5 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
             />
+            <p className="text-[11px] text-slate-500 mt-1">
+              You can save with just a name and add a phone number later for WhatsApp or SMS sharing.
+            </p>
           </div>
 
           <button

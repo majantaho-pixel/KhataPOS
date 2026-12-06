@@ -14,12 +14,17 @@ import {
 } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
 import {
+  AppDensity,
+  AppLanguage,
   Bill,
   CartItem,
   Customer,
   KiranaAppState,
   PaymentMode,
   Product,
+  SecuritySettings,
+  SettingsSubScreen,
+  SharingPreference,
   TabId,
 } from './types';
 import {
@@ -29,6 +34,16 @@ import {
   normalizeKiranaState,
   formatWeight,
 } from './data/defaultData';
+import { computeCustomerAccounting } from './utils/ledgerAccounting';
+import {
+  clearCustomerKhataRemote,
+  deleteCustomerRemote,
+  isCloudReachableFromRuntime,
+  requestCustomerShareLink,
+  revokeCustomerShareLink,
+  syncStoreToCloud,
+} from './utils/cloudSync';
+import { isSecurityConfigured } from './utils/security';
 import { LooseCalculatorModal } from './components/LooseCalculatorModal';
 import { CartPanel } from './components/CartPanel';
 import { ReceiptModal } from './components/ReceiptModal';
@@ -37,6 +52,8 @@ import { StockView } from './components/StockView';
 import { RecordsView } from './components/RecordsView';
 import { SettingsView } from './components/SettingsView';
 import { AddCustomerModal } from './components/AddCustomerModal';
+import { AuthGateModal } from './components/AuthGateModal';
+import { DeleteWarningModal } from './components/DeleteWarningModal';
 import { BrandMark, SplashLogo } from './components/SplashLogo';
 
 function loadInitialState(): KiranaAppState {
@@ -63,17 +80,39 @@ function loadInitialState(): KiranaAppState {
   return createEmptyStoreState();
 }
 
+type ProtectedWorkflow =
+  | { action: 'clear-khata'; customer: Customer; step: 'confirm' | 'auth' }
+  | { action: 'delete-customer'; customer: Customer; step: 'confirm' | 'auth' | 'final-confirm' }
+  | null;
+
+interface VerifiedActionProof {
+  nonce: string;
+  action: 'clear-khata' | 'delete-customer';
+  customerId: string;
+  issuedAt: number;
+}
+
+function generateActionNonce(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `sec_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function App() {
   const [state, setState] = useState<KiranaAppState>(loadInitialState);
+  const stateRef = useRef<KiranaAppState>(state);
+  stateRef.current = state;
+
   const [activeTab, setActiveTab] = useState<TabId>('pos');
+  const [settingsSubScreen, setSettingsSubScreen] = useState<SettingsSubScreen>('menu');
   const [posFilter, setPosFilter] = useState<'all' | 'loose' | 'packed'>('all');
   const [posSearch, setPosSearch] = useState('');
   const [cart, setCart] = useState<CartItem[]>([]);
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('Cash');
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(() => {
-    const initial = loadInitialState();
-    return initial.customers[0]?.id || '';
-  });
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
+    () => state.customers[0]?.id || ''
+  );
 
   const [browserOffline, setBrowserOffline] = useState<boolean>(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
@@ -86,11 +125,17 @@ export default function App() {
   const [activeReceipt, setActiveReceipt] = useState<Bill | null>(null);
   const [newCustomerContext, setNewCustomerContext] = useState<'none' | 'cart' | 'khata'>('none');
   const [showSplash, setShowSplash] = useState<boolean>(true);
+  const [isAppLocked, setIsAppLocked] = useState<boolean>(() =>
+    Boolean(state.security?.appLockEnabled && isSecurityConfigured(state.security))
+  );
+  const [protectedWorkflow, setProtectedWorkflow] = useState<ProtectedWorkflow>(null);
+  const authProofRef = useRef<VerifiedActionProof | null>(null);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const offline = simulatedOffline || browserOffline;
+  const securityConfigured = isSecurityConfigured(state.security);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -99,61 +144,92 @@ export default function App() {
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToastMsg(null);
-    }, 2400);
+    }, 2600);
   }, []);
+
+  const saveToLocal = useCallback((next: KiranaAppState) => {
+    stateRef.current = next;
+    setState(next);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const executeCloudSync = useCallback(
+    async (targetState: KiranaAppState, showSuccessToast = false): Promise<KiranaAppState> => {
+      if (simulatedOffline || browserOffline) {
+        if (showSuccessToast) showToast('Connect to internet to sync backup');
+        return targetState;
+      }
+      if (!isCloudReachableFromRuntime(targetState.cloudServerUrl)) {
+        if (showSuccessToast) {
+          showToast('Set Cloud Server URL in Settings to sync from mobile APK');
+        }
+        return targetState;
+      }
+
+      setIsSyncing(true);
+      try {
+        const res = await syncStoreToCloud(targetState);
+        const current = stateRef.current;
+        const syncedCustomers = current.customers.map((c) => ({
+          ...c,
+          shareToken: res.activeTokens[c.id] || null,
+          shareUrl: res.shareUrls[c.id] || null,
+        }));
+        const synced: KiranaAppState = {
+          ...current,
+          storeId: res.storeId,
+          syncSecret: res.syncSecret || current.syncSecret,
+          customers: syncedCustomers,
+          pendingSync: 0,
+          lastSync: res.lastSync,
+        };
+        saveToLocal(synced);
+        if (showSuccessToast) showToast('Cloud backup synced!');
+        return synced;
+      } catch {
+        const current = stateRef.current;
+        const pendingFallback: KiranaAppState = {
+          ...current,
+          pendingSync: Math.max(1, current.pendingSync || 0),
+        };
+        saveToLocal(pendingFallback);
+        if (showSuccessToast) showToast('Cloud sync failed — changes kept locally');
+        return pendingFallback;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [simulatedOffline, browserOffline, saveToLocal, showToast]
+  );
 
   const persistState = useCallback(
     (nextState: KiranaAppState, recordPending = true) => {
       const updated: KiranaAppState = {
         ...nextState,
-        pendingSync: recordPending
-          ? offline
-            ? (nextState.pendingSync || 0) + 1
-            : 0
-          : nextState.pendingSync,
-        lastSync:
-          recordPending && !offline ? new Date().toISOString() : nextState.lastSync,
+        pendingSync: recordPending ? (nextState.pendingSync || 0) + 1 : nextState.pendingSync,
       };
-      setState(updated);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-      } catch {
-        // ignore storage quota errors
+      saveToLocal(updated);
+
+      if (recordPending && !offline && isCloudReachableFromRuntime(updated.cloudServerUrl)) {
+        void executeCloudSync(updated, false);
       }
     },
-    [offline]
+    [offline, saveToLocal, executeCloudSync]
   );
 
   const runCloudSync = useCallback(() => {
-    if (simulatedOffline || browserOffline) {
-      showToast('Connect to internet to sync backup');
-      return;
-    }
-    setIsSyncing(true);
-    window.setTimeout(() => {
-      setIsSyncing(false);
-      setState((prev) => {
-        const synced: KiranaAppState = {
-          ...prev,
-          pendingSync: 0,
-          lastSync: new Date().toISOString(),
-        };
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(synced));
-        } catch {
-          // ignore
-        }
-        return synced;
-      });
-      showToast('Cloud backup uploaded!');
-    }, 1000);
-  }, [simulatedOffline, browserOffline, showToast]);
+    void executeCloudSync(stateRef.current, true);
+  }, [executeCloudSync]);
 
   useEffect(() => {
     const handleOnline = () => {
       setBrowserOffline(false);
-      if (!simulatedOffline && state.pendingSync > 0) {
-        runCloudSync();
+      if (!simulatedOffline && stateRef.current.pendingSync > 0) {
+        void executeCloudSync(stateRef.current, true);
       }
     };
     const handleOffline = () => {
@@ -166,26 +242,37 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [simulatedOffline, state.pendingSync, runCloudSync, showToast]);
+  }, [simulatedOffline, executeCloudSync, showToast]);
 
   const toggleNetworkSimulation = () => {
     const nextSimOffline = !simulatedOffline;
     setSimulatedOffline(nextSimOffline);
-    if (!nextSimOffline && !browserOffline && state.pendingSync > 0) {
+    if (!nextSimOffline && !browserOffline && stateRef.current.pendingSync > 0) {
       setIsSyncing(true);
-      window.setTimeout(() => {
-        setIsSyncing(false);
-        setState((prev) => {
-          const synced: KiranaAppState = {
-            ...prev,
+      void (async () => {
+        try {
+          const synced = await syncStoreToCloud(stateRef.current);
+          const current = stateRef.current;
+          const updated: KiranaAppState = {
+            ...current,
+            storeId: synced.storeId,
+            syncSecret: synced.syncSecret || current.syncSecret,
+            customers: current.customers.map((c) => ({
+              ...c,
+              shareToken: synced.activeTokens[c.id] || null,
+              shareUrl: synced.shareUrls[c.id] || null,
+            })),
             pendingSync: 0,
-            lastSync: new Date().toISOString(),
+            lastSync: synced.lastSync,
           };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(synced));
-          return synced;
-        });
-        showToast('Online! Offline changes synced');
-      }, 1000);
+          saveToLocal(updated);
+          showToast('Online! Offline changes synced');
+        } catch {
+          showToast('Online mode active (tap Sync Backup to retry)');
+        } finally {
+          setIsSyncing(false);
+        }
+      })();
     } else {
       showToast(
         nextSimOffline || browserOffline
@@ -307,7 +394,20 @@ export default function App() {
 
     const total = cart.reduce((sum, item) => sum + item.total, 0);
     const nowIso = new Date().toISOString();
-    const billId = `B-${1001 + state.bills.length}`;
+    const existingBillIds = new Set(state.bills.map((b) => b.id));
+    let maxBillNum = 1000;
+    for (const b of state.bills) {
+      const match = /^B-(\d+)$/.exec(b.id);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (num > maxBillNum) maxBillNum = num;
+      }
+    }
+    let candidateNum = Math.max(maxBillNum + 1, 1001 + state.bills.length);
+    while (existingBillIds.has(`B-${candidateNum}`)) {
+      candidateNum += 1;
+    }
+    const billId = `B-${candidateNum}`;
 
     const nextProducts = state.products.map((p) => {
       const deducted = cart
@@ -329,28 +429,29 @@ export default function App() {
       if (cust) {
         customerName = cust.name;
         billCustId = cust.id;
-        nextCustomers = state.customers.map((c) =>
-          c.id === cust.id
-            ? {
-                ...c,
-                balance: c.balance + total,
-                ledger: [
-                  {
-                    id: `l_${Date.now()}`,
-                    type: 'bill',
-                    date: nowIso,
-                    amount: total,
-                    items: cart.map((ci) => ({
-                      name: ci.name,
-                      qtyLabel: ci.qtyLabel,
-                      total: ci.total,
-                    })),
-                  },
-                  ...c.ledger,
-                ],
-              }
-            : c
-        );
+        nextCustomers = state.customers.map((c) => {
+          if (c.id !== cust.id) return c;
+          const nextLedger = [
+            {
+              id: `l_${Date.now()}`,
+              type: 'bill' as const,
+              date: nowIso,
+              amount: total,
+              items: cart.map((ci) => ({
+                name: ci.name,
+                qtyLabel: ci.qtyLabel,
+                total: ci.total,
+              })),
+            },
+            ...c.ledger,
+          ];
+          const acc = computeCustomerAccounting({ ledger: nextLedger });
+          return {
+            ...c,
+            balance: acc.netBalance,
+            ledger: nextLedger,
+          };
+        });
       }
     }
 
@@ -391,17 +492,18 @@ export default function App() {
     setCart([]);
     setMobileCartOpen(false);
     setActiveReceipt(newBill);
-    showToast(offline ? 'Bill saved locally (Offline)' : 'Bill saved & synced!');
+    showToast(offline ? 'Bill saved locally (Offline)' : 'Bill saved & syncing!');
   };
 
   /* ---------------- KHATA & STOCK HANDLERS ---------------- */
   const handleSaveNewCustomer = (name: string, phone: string) => {
+    const cleanPrefix = (name.replace(/[^a-zA-Z]/g, '').slice(0, 3) || 'CUS').toUpperCase();
     const newCustomer: Customer = {
-      id: `c_${Date.now()}`,
+      id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name,
       phone,
       balance: 0,
-      portalCode: `${name.slice(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      portalCode: `${cleanPrefix}-${Math.floor(1000 + Math.random() * 9000)}`,
       ledger: [],
     };
     const nextState: KiranaAppState = {
@@ -414,40 +516,97 @@ export default function App() {
     showToast('Customer added');
   };
 
-  const handleReceivePayment = (customerId: string, amount: number, note: string) => {
+  const handleUpdateCustomer = (customerId: string, name: string, phone: string) => {
     const nextCustomers = state.customers.map((c) =>
-      c.id === customerId
-        ? {
-            ...c,
-            balance: Math.max(0, c.balance - amount),
-            ledger: [
-              {
-                id: `p_${Date.now()}`,
-                type: 'payment' as const,
-                date: new Date().toISOString(),
-                amount,
-                note,
-              },
-              ...c.ledger,
-            ],
-          }
-        : c
+      c.id === customerId ? { ...c, name, phone } : c
     );
-    persistState({ ...state, customers: nextCustomers }, true);
-    showToast(`Rs. ${amount.toLocaleString()} deducted from Khata`);
+    const nextBills = state.bills.map((b) =>
+      b.customerId === customerId ? { ...b, customerName: name } : b
+    );
+    persistState({ ...state, customers: nextCustomers, bills: nextBills }, true);
+    showToast('Customer details updated');
   };
 
-  const handleDeleteCustomer = (customerId: string) => {
-    const nextCustomers = state.customers.filter((c) => c.id !== customerId);
+  const handleReceivePayment = (customerId: string, amount: number, note: string) => {
+    const nextCustomers = state.customers.map((c) => {
+      if (c.id !== customerId) return c;
+      const nextLedger = [
+        {
+          id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          type: 'payment' as const,
+          date: new Date().toISOString(),
+          amount,
+          note,
+        },
+        ...c.ledger,
+      ];
+      const acc = computeCustomerAccounting({ ledger: nextLedger });
+      return {
+        ...c,
+        balance: acc.netBalance,
+        ledger: nextLedger,
+      };
+    });
+    persistState({ ...state, customers: nextCustomers }, true);
+    showToast(`Payment Rs. ${amount.toLocaleString()} recorded`);
+  };
+
+  const consumeValidProof = (
+    action: 'clear-khata' | 'delete-customer',
+    customerId: string,
+    nonce: string
+  ): boolean => {
+    const proof = authProofRef.current;
+    if (!proof) return false;
+    const isFresh = Date.now() - proof.issuedAt <= 5 * 60 * 1000;
+    const matches =
+      proof.nonce === nonce &&
+      proof.action === action &&
+      proof.customerId === customerId &&
+      isFresh &&
+      isSecurityConfigured(stateRef.current.security);
+    if (matches) {
+      authProofRef.current = null;
+      return true;
+    }
+    return false;
+  };
+
+  const executeAuthorizedDeleteCustomer = async (customerId: string, nonce: string) => {
+    if (!consumeValidProof('delete-customer', customerId, nonce)) {
+      showToast('Security verification required before deleting customer');
+      return;
+    }
+    const current = stateRef.current;
+    if (!offline && current.storeId && current.syncSecret) {
+      try {
+        await deleteCustomerRemote(current, customerId);
+      } catch {
+        // still proceed locally and mark pending sync
+      }
+    }
+    const nextCustomers = stateRef.current.customers.filter((c) => c.id !== customerId);
     if (selectedCustomerId === customerId) {
       setSelectedCustomerId(nextCustomers[0]?.id || '');
     }
-    persistState({ ...state, customers: nextCustomers }, true);
+    persistState({ ...stateRef.current, customers: nextCustomers }, true);
     showToast('Customer deleted');
   };
 
-  const handleClearCustomerKhata = (customerId: string) => {
-    const nextCustomers = state.customers.map((c) =>
+  const executeAuthorizedClearKhata = async (customerId: string, nonce: string) => {
+    if (!consumeValidProof('clear-khata', customerId, nonce)) {
+      showToast('Security verification required before clearing Khata');
+      return;
+    }
+    const current = stateRef.current;
+    if (!offline && current.storeId && current.syncSecret) {
+      try {
+        await clearCustomerKhataRemote(current, customerId);
+      } catch {
+        // fall back to sync queue
+      }
+    }
+    const nextCustomers = stateRef.current.customers.map((c) =>
       c.id === customerId
         ? {
             ...c,
@@ -456,28 +615,65 @@ export default function App() {
           }
         : c
     );
-    persistState({ ...state, customers: nextCustomers }, true);
-    showToast('Customer Khata cleared');
+    persistState({ ...stateRef.current, customers: nextCustomers }, true);
+    showToast('Customer Khata cleared to Rs. 0');
   };
 
-  const handleDeleteLedgerEntry = (customerId: string, entryId: string) => {
-    const nextCustomers = state.customers.map((c) => {
-      if (c.id !== customerId) return c;
-      const target = c.ledger.find((e) => e.id === entryId);
-      if (!target) return c;
-      const nextBalance =
-        target.type === 'bill'
-          ? Math.max(0, c.balance - target.amount)
-          : c.balance + target.amount;
-      return {
-        ...c,
-        balance: nextBalance,
-        ledger: c.ledger.filter((e) => e.id !== entryId),
-      };
-    });
-    persistState({ ...state, customers: nextCustomers }, true);
-    showToast('Khata entry deleted');
+  const handleRequestClearKhata = (customer: Customer) => {
+    authProofRef.current = null;
+    setProtectedWorkflow({ action: 'clear-khata', customer, step: 'confirm' });
   };
+
+  const handleRequestDeleteCustomer = (customer: Customer) => {
+    authProofRef.current = null;
+    setProtectedWorkflow({ action: 'delete-customer', customer, step: 'confirm' });
+  };
+
+  const handleEnsureCustomerShareLink = useCallback(
+    async (customerId: string, regenerate = false): Promise<string | null> => {
+      if (offline) return null;
+      try {
+        let current = stateRef.current;
+        if (!current.storeId || !current.syncSecret || current.pendingSync > 0) {
+          current = await executeCloudSync(current, false);
+        }
+        const result = await requestCustomerShareLink(current, customerId, regenerate);
+        const latest = stateRef.current;
+        const nextCustomers = latest.customers.map((c) =>
+          c.id === customerId
+            ? { ...c, shareToken: result.token, shareUrl: result.shareUrl }
+            : c
+        );
+        saveToLocal({ ...latest, customers: nextCustomers });
+        return result.shareUrl;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to generate share link');
+        return null;
+      }
+    },
+    [offline, executeCloudSync, saveToLocal, showToast]
+  );
+
+  const handleRevokeCustomerShareLink = useCallback(
+    async (customerId: string) => {
+      const current = stateRef.current;
+      if (offline) {
+        showToast('Connect to internet to revoke active cloud link');
+        return;
+      }
+      try {
+        await revokeCustomerShareLink(current, customerId);
+        const nextCustomers = stateRef.current.customers.map((c) =>
+          c.id === customerId ? { ...c, shareToken: null, shareUrl: null } : c
+        );
+        saveToLocal({ ...stateRef.current, customers: nextCustomers });
+        showToast('Personal ledger link revoked');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to revoke link');
+      }
+    },
+    [offline, saveToLocal, showToast]
+  );
 
   const handleSaveProduct = (productData: Omit<Product, 'id'>, existingId?: string) => {
     let nextProducts: Product[];
@@ -510,27 +706,82 @@ export default function App() {
     showToast(name ? `Shop name set to "${name}"` : 'Using default KhataPOS name');
   };
 
+  const handleUpdateSharingPreference = (pref: SharingPreference) => {
+    persistState({ ...state, sharingPreference: pref }, true);
+    showToast(
+      pref === 'sms'
+        ? 'Customer sharing set to SMS'
+        : 'Customer sharing set to WhatsApp'
+    );
+  };
+
+  const handleUpdateCustomShareTemplate = (template: string) => {
+    persistState({ ...state, customShareTemplate: template }, true);
+    showToast(template ? 'Custom message template saved' : 'Default message template restored');
+  };
+
+  const handleUpdateCloudServerUrl = (url: string) => {
+    persistState({ ...state, cloudServerUrl: url }, false);
+    showToast(url ? 'Cloud Server URL saved' : 'Using default app server URL');
+  };
+
+  const handleUpdateLanguage = (language: AppLanguage) => {
+    persistState({ ...stateRef.current, language }, false);
+    showToast(language === 'ur' ? 'English + Urdu labels active' : 'English labels active');
+  };
+
+  const handleUpdateAppearanceDensity = (appearanceDensity: AppDensity) => {
+    persistState({ ...stateRef.current, appearanceDensity }, false);
+    showToast(appearanceDensity === 'compact' ? 'Compact display active' : 'Comfortable display active');
+  };
+
+  const handleUpdateSecurity = (nextSecurity: SecuritySettings) => {
+    const current = stateRef.current;
+    const updated: KiranaAppState = {
+      ...current,
+      security: nextSecurity,
+    };
+    saveToLocal(updated);
+  };
+
   const handleDownloadBackup = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], {
+    const { security: _omitSec, syncSecret: _omitSecret, ...safeExport } = stateRef.current;
+    const blob = new Blob([JSON.stringify(safeExport, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `kirana-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `khatapos-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Backup JSON downloaded');
+  };
+
+  const handleRestoreBackup = (parsed: KiranaAppState) => {
+    const current = stateRef.current;
+    const normalized = normalizeKiranaState(parsed, false);
+    const merged: KiranaAppState = {
+      ...normalized,
+      storeId: current.storeId,
+      syncSecret: current.syncSecret,
+      cloudServerUrl: normalized.cloudServerUrl || current.cloudServerUrl || '',
+      security: current.security,
+    };
+    setCart([]);
+    setSelectedCustomerId(merged.customers[0]?.id || '');
+    persistState(merged, true);
+    showToast(`Backup restored (${merged.products.length} items, ${merged.customers.length} customers)`);
   };
 
   const handleClearAllData = () => {
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(LEGACY_STORAGE_KEY);
     const fresh = createEmptyStoreState();
-    setState(fresh);
+    saveToLocal(fresh);
     setCart([]);
     setSelectedCustomerId('');
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
+    setIsAppLocked(false);
     showToast('All store data erased');
   };
 
@@ -556,6 +807,17 @@ export default function App() {
 
   const shopName = state.shopName || '';
   const displayBrand = shopName.trim() || 'KhataPOS';
+  const language: AppLanguage = state.language === 'ur' ? 'ur' : 'en';
+  const appearanceDensity: AppDensity =
+    state.appearanceDensity === 'compact' ? 'compact' : 'comfortable';
+  const isCompact = appearanceDensity === 'compact';
+
+  const handleSelectNavTab = (tab: TabId) => {
+    setActiveTab(tab);
+    if (tab === 'settings') {
+      setSettingsSubScreen('menu');
+    }
+  };
 
   return (
     <div className="min-h-dvh bg-[#f4f5f7] text-slate-900 flex flex-col">
@@ -570,7 +832,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
           <button
             type="button"
-            onClick={() => setActiveTab('pos')}
+            onClick={() => handleSelectNavTab('pos')}
             className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 text-left"
           >
             <BrandMark className="w-8 h-8 shrink-0" />
@@ -584,7 +846,7 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => handleSelectNavTab(item.id)}
                   className={`relative py-2 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
                     active ? 'text-emerald-700' : 'text-slate-600 hover:text-slate-900'
                   }`}
@@ -712,7 +974,7 @@ export default function App() {
                   No items found matching "{posSearch}".
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className={`grid grid-cols-2 sm:grid-cols-3 ${isCompact ? 'gap-2.5' : 'gap-3'}`}>
                   {filteredProducts.map((p) => {
                     const isLoose = p.type === 'loose';
                     const isLow = p.stock <= p.lowLimit;
@@ -725,7 +987,9 @@ export default function App() {
                         key={p.id}
                         type="button"
                         onClick={() => handleProductTap(p)}
-                        className="text-left bg-white border border-slate-200 hover:border-emerald-400 rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between gap-3 transition-all active:scale-[0.98]"
+                        className={`text-left bg-white border border-slate-200 hover:border-emerald-400 rounded-2xl flex flex-col justify-between transition-all active:scale-[0.98] ${
+                          isCompact ? 'p-3 gap-2' : 'p-3.5 sm:p-4 gap-3'
+                        }`}
                       >
                         <div>
                           <div className="flex items-center justify-between gap-2 text-[11px] font-semibold mb-1">
@@ -787,11 +1051,19 @@ export default function App() {
           <KhataView
             shopName={shopName}
             customers={state.customers}
+            sharingPreference={state.sharingPreference || 'whatsapp'}
+            customShareTemplate={state.customShareTemplate || ''}
+            offline={offline}
+            pendingSync={state.pendingSync}
+            compact={isCompact}
+            securityConfigured={securityConfigured}
             onOpenNewCustomer={() => setNewCustomerContext('khata')}
             onReceivePayment={handleReceivePayment}
-            onDeleteCustomer={handleDeleteCustomer}
-            onClearKhata={handleClearCustomerKhata}
-            onDeleteLedgerEntry={handleDeleteLedgerEntry}
+            onUpdateCustomer={handleUpdateCustomer}
+            onRequestDeleteCustomer={handleRequestDeleteCustomer}
+            onRequestClearKhata={handleRequestClearKhata}
+            onEnsureShareLink={handleEnsureCustomerShareLink}
+            onRevokeShareLink={handleRevokeCustomerShareLink}
             onNotify={showToast}
           />
         )}
@@ -809,32 +1081,43 @@ export default function App() {
           <RecordsView
             bills={state.bills}
             customers={state.customers}
-            pendingSync={state.pendingSync}
-            lastSync={state.lastSync}
-            offline={offline}
-            isSyncing={isSyncing}
-            onSyncNow={runCloudSync}
-            onDownloadBackup={handleDownloadBackup}
             onOpenReceipt={(bill) => setActiveReceipt(bill)}
-            onOpenSettings={() => setActiveTab('settings')}
+            compact={isCompact}
           />
         )}
 
         {activeTab === 'settings' && (
           <SettingsView
+            subScreen={settingsSubScreen}
+            onSubScreenChange={setSettingsSubScreen}
             shopName={shopName}
+            sharingPreference={state.sharingPreference || 'whatsapp'}
+            customShareTemplate={state.customShareTemplate || ''}
+            cloudServerUrl={state.cloudServerUrl || ''}
+            language={language}
+            appearanceDensity={appearanceDensity}
+            security={state.security || {}}
             products={state.products}
+            customers={state.customers}
             bills={state.bills}
             pendingSync={state.pendingSync}
+            lastSync={state.lastSync}
             offline={offline}
             isSyncing={isSyncing}
             onUpdateShopName={handleUpdateShopName}
+            onUpdateSharingPreference={handleUpdateSharingPreference}
+            onUpdateCustomShareTemplate={handleUpdateCustomShareTemplate}
+            onUpdateCloudServerUrl={handleUpdateCloudServerUrl}
+            onUpdateLanguage={handleUpdateLanguage}
+            onUpdateAppearanceDensity={handleUpdateAppearanceDensity}
+            onUpdateSecurity={handleUpdateSecurity}
+            onLockNow={() => setIsAppLocked(true)}
             onReplaySplash={() => setShowSplash(true)}
-            onSaveProduct={handleSaveProduct}
-            onDeleteProduct={handleDeleteProduct}
             onSyncNow={runCloudSync}
             onDownloadBackup={handleDownloadBackup}
+            onRestoreBackup={handleRestoreBackup}
             onClearAllData={handleClearAllData}
+            onOpenReceipt={(bill) => setActiveReceipt(bill)}
             onNotify={showToast}
           />
         )}
@@ -875,7 +1158,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => handleSelectNavTab(item.id)}
               className={`min-h-[48px] flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
                 active ? 'text-emerald-700' : 'text-slate-500'
               }`}
@@ -956,6 +1239,119 @@ export default function App() {
           bill={activeReceipt}
           customer={receiptCustomer}
           onClose={() => setActiveReceipt(null)}
+        />
+      )}
+
+      {/* Step 1: Confirmation Warning before Security Auth Gate */}
+      {protectedWorkflow?.step === 'confirm' && (
+        <DeleteWarningModal
+          title={
+            protectedWorkflow.action === 'clear-khata'
+              ? `Clear Khata for "${protectedWorkflow.customer.name}"?`
+              : `Delete Customer "${protectedWorkflow.customer.name}"?`
+          }
+          warningMessage={
+            protectedWorkflow.action === 'clear-khata'
+              ? `Are you sure you want to clear all ${protectedWorkflow.customer.ledger.length} transaction entries for "${protectedWorkflow.customer.name}" and reset their balance to Rs. 0? You will be asked to verify with PIN or Biometric authentication next.`
+              : `Warning: This will permanently delete "${protectedWorkflow.customer.name}", all ${protectedWorkflow.customer.ledger.length} Khata entries, and revoke any shared web links. Owner authentication is required before deletion.`
+          }
+          confirmLabel={
+            protectedWorkflow.action === 'clear-khata'
+              ? 'Continue to Verify'
+              : 'Continue to Authenticate'
+          }
+          requireAck={false}
+          onCancel={() => {
+            authProofRef.current = null;
+            setProtectedWorkflow(null);
+          }}
+          onConfirm={() => {
+            setProtectedWorkflow((prev) => (prev ? { ...prev, step: 'auth' } : null));
+          }}
+        />
+      )}
+
+      {/* Step 2: Mandatory Owner Security Authentication Gate (Clear Khata / Delete Customer) */}
+      {protectedWorkflow?.step === 'auth' && (
+        <AuthGateModal
+          mode="action-verify"
+          title={
+            protectedWorkflow.action === 'clear-khata'
+              ? 'Verify to Clear Customer Khata'
+              : 'Verify to Delete Customer'
+          }
+          subtitle={`Confirm identity for "${protectedWorkflow.customer.name}"`}
+          security={state.security || {}}
+          onUpdateSecurity={handleUpdateSecurity}
+          onCancel={() => {
+            authProofRef.current = null;
+            setProtectedWorkflow(null);
+          }}
+          onOpenSecuritySettings={() => {
+            authProofRef.current = null;
+            setProtectedWorkflow(null);
+            setActiveTab('settings');
+            setSettingsSubScreen('security');
+          }}
+          onVerified={() => {
+            if (!isSecurityConfigured(stateRef.current.security)) {
+              authProofRef.current = null;
+              setProtectedWorkflow(null);
+              showToast('Security configuration required first');
+              return;
+            }
+            const nonce = generateActionNonce();
+            const target = protectedWorkflow;
+            authProofRef.current = {
+              nonce,
+              action: target.action,
+              customerId: target.customer.id,
+              issuedAt: Date.now(),
+            };
+            if (target.action === 'clear-khata') {
+              setProtectedWorkflow(null);
+              void executeAuthorizedClearKhata(target.customer.id, nonce);
+            } else {
+              setProtectedWorkflow({
+                action: 'delete-customer',
+                customer: target.customer,
+                step: 'final-confirm',
+              });
+            }
+          }}
+        />
+      )}
+
+      {/* Step 3: Final Irreversible Confirmation (Delete Customer after Authentication) */}
+      {protectedWorkflow?.step === 'final-confirm' &&
+        protectedWorkflow.action === 'delete-customer' && (
+          <DeleteWarningModal
+            title={`Final Confirmation: Delete "${protectedWorkflow.customer.name}"?`}
+            warningMessage={`Authentication verified. Confirm permanent deletion of "${protectedWorkflow.customer.name}" and all associated Khata history. This cannot be undone.`}
+            confirmLabel="Delete Permanently"
+            requireAck
+            onCancel={() => {
+              authProofRef.current = null;
+              setProtectedWorkflow(null);
+            }}
+            onConfirm={() => {
+              const nonce = authProofRef.current?.nonce || '';
+              const targetId = protectedWorkflow.customer.id;
+              setProtectedWorkflow(null);
+              void executeAuthorizedDeleteCustomer(targetId, nonce);
+            }}
+          />
+        )}
+
+      {/* App Login Protection Lock Screen (shown right after splash finishes) */}
+      {!showSplash && isAppLocked && securityConfigured && (
+        <AuthGateModal
+          mode="app-lock"
+          title={`${displayBrand} Locked`}
+          subtitle="Verify your identity to access your store"
+          security={state.security || {}}
+          onUpdateSecurity={handleUpdateSecurity}
+          onVerified={() => setIsAppLocked(false)}
         />
       )}
     </div>

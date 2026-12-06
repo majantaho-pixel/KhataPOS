@@ -2,6 +2,11 @@ import React from 'react';
 import { X, Printer, MessageCircle, Check } from 'lucide-react';
 import { Bill, Customer } from '../types';
 import { formatDate, formatWaPhone } from '../data/defaultData';
+import {
+  computeCustomerAccounting,
+  formatPlainRupees,
+  formatShareBalanceText,
+} from '../utils/ledgerAccounting';
 
 interface ReceiptModalProps {
   shopName: string;
@@ -17,6 +22,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   onClose,
 }) => {
   const displayShop = shopName.trim() || 'KhataPOS';
+  const customerAcc = customer ? computeCustomerAccounting(customer) : null;
 
   const waLines = [
     `*${displayShop}*`,
@@ -27,7 +33,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     ...bill.items.map((i) => `${i.name} (${i.qtyLabel}) - Rs. ${i.total}`),
     `----------------`,
     `*Total Bill: Rs. ${bill.total}*`,
-    customer ? `Updated Khata Balance: Rs. ${customer.balance}` : '',
+    customerAcc ? `Updated Khata Balance: ${formatShareBalanceText(customerAcc.netBalance)}` : '',
     `Thank you for shopping!`,
   ]
     .filter(Boolean)
@@ -98,10 +104,20 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             <span>TOTAL</span>
             <span>Rs. {bill.total.toLocaleString()}</span>
           </div>
-          {customer && (
+          {customerAcc && (
             <div className="flex justify-between items-center text-[11px] text-slate-600 mt-1.5 tabular-nums">
-              <span>Total Khata Due:</span>
-              <span className="font-bold text-rose-700">Rs. {customer.balance.toLocaleString()}</span>
+              <span>Khata Balance:</span>
+              <span
+                className={`font-bold ${
+                  customerAcc.status === 'CREDIT'
+                    ? 'text-emerald-700'
+                    : customerAcc.status === 'DEBIT'
+                      ? 'text-rose-700'
+                      : 'text-slate-600'
+                }`}
+              >
+                {formatPlainRupees(customerAcc.netBalance)}
+              </span>
             </div>
           )}
         </div>

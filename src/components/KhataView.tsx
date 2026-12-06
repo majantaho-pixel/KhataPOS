@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Search,
   UserPlus,
   X,
   ArrowLeft,
   MessageCircle,
+  MessageSquare,
   Eye,
   Plus,
   ChevronRight,
@@ -13,51 +14,94 @@ import {
   Trash2,
   RotateCcw,
   Users,
+  Settings,
+  Copy,
+  RefreshCw,
+  ShieldOff,
+  ExternalLink,
+  Check,
+  Send,
+  ShieldCheck,
 } from 'lucide-react';
-import { Customer, LedgerEntry } from '../types';
-import { formatDate, formatWaPhone } from '../data/defaultData';
+import { Customer, SharingPreference } from '../types';
+import { formatDate, formatWaPhone, isValidPhone } from '../data/defaultData';
+import {
+  buildCustomerShareMessage,
+  computeCustomerAccounting,
+  formatPlainRupees,
+  getTotalCustomerAdvanceCredit,
+  getTotalMarketUdhar,
+} from '../utils/ledgerAccounting';
 import { DeleteWarningModal } from './DeleteWarningModal';
 
 interface KhataViewProps {
   shopName: string;
   customers: Customer[];
+  sharingPreference: SharingPreference;
+  customShareTemplate: string;
+  offline: boolean;
+  pendingSync: number;
+  compact?: boolean;
+  securityConfigured: boolean;
   onOpenNewCustomer: () => void;
   onReceivePayment: (customerId: string, amount: number, note: string) => void;
-  onDeleteCustomer: (customerId: string) => void;
-  onClearKhata: (customerId: string) => void;
-  onDeleteLedgerEntry: (customerId: string, entryId: string) => void;
+  onUpdateCustomer: (customerId: string, name: string, phone: string) => void;
+  onRequestDeleteCustomer: (customer: Customer) => void;
+  onRequestClearKhata: (customer: Customer) => void;
+  onEnsureShareLink: (customerId: string, regenerate?: boolean) => Promise<string | null>;
+  onRevokeShareLink: (customerId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
-type DetailSubview = 'ledger' | 'payment' | 'portal';
+type DetailSubview = 'ledger' | 'payment' | 'portal' | 'settings';
 
 type PendingWarningAction =
-  | { type: 'delete-customer'; customer: Customer }
-  | { type: 'clear-khata'; customer: Customer }
-  | { type: 'delete-entry'; customer: Customer; entry: LedgerEntry }
+  | { type: 'revoke-link'; customer: Customer }
+  | { type: 'regenerate-link'; customer: Customer }
   | null;
 
 export const KhataView: React.FC<KhataViewProps> = ({
   shopName,
   customers,
+  sharingPreference,
+  customShareTemplate,
+  offline,
+  pendingSync,
+  compact = false,
+  securityConfigured,
   onOpenNewCustomer,
   onReceivePayment,
-  onDeleteCustomer,
-  onClearKhata,
-  onDeleteLedgerEntry,
+  onUpdateCustomer,
+  onRequestDeleteCustomer,
+  onRequestClearKhata,
+  onEnsureShareLink,
+  onRevokeShareLink,
   onNotify,
 }) => {
   const displayShop = shopName.trim() || 'KhataPOS';
   const [search, setSearch] = useState('');
   const [activeCustomerId, setActiveCustomerId] = useState<string | null>(null);
   const [subview, setSubview] = useState<DetailSubview>('ledger');
+
   const [payAmt, setPayAmt] = useState('');
   const [payNote, setPayNote] = useState('Cash received');
-  const [showManageOptions, setShowManageOptions] = useState(false);
-  const [enableEntryDelete, setEnableEntryDelete] = useState(false);
+
+  // Customer Settings form state
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+
+  // Optional customizable share message per customer view
+  const [showCustomMsg, setShowCustomMsg] = useState(false);
+  const [customMsgDraft, setCustomMsgDraft] = useState('');
+  const [customMsgTouched, setCustomMsgTouched] = useState(false);
+
+  const [shareBusy, setShareBusy] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [pendingWarning, setPendingWarning] = useState<PendingWarningAction>(null);
 
-  const totalUdhar = customers.reduce((sum, c) => sum + c.balance, 0);
+  const totalUdhar = getTotalMarketUdhar(customers);
+  const totalAdvanceCredit = getTotalCustomerAdvanceCredit(customers);
+
   const filtered = customers.filter(
     (c) =>
       c.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -65,14 +109,45 @@ export const KhataView: React.FC<KhataViewProps> = ({
   );
 
   const activeCustomer = customers.find((c) => c.id === activeCustomerId) || null;
+  const activeAccounting = activeCustomer ? computeCustomerAccounting(activeCustomer) : null;
+
+  // Keep draft message synchronized unless owner manually edited it
+  useEffect(() => {
+    if (!activeCustomer || customMsgTouched) return;
+    setCustomMsgDraft(
+      buildCustomerShareMessage({
+        businessName: displayShop,
+        customer: activeCustomer,
+        ledgerUrl: activeCustomer.shareUrl || '[Live link generated on Share]',
+        template: customShareTemplate,
+      })
+    );
+  }, [activeCustomer, displayShop, customShareTemplate, customMsgTouched]);
 
   const openDetail = (c: Customer) => {
+    const acc = computeCustomerAccounting(c);
     setActiveCustomerId(c.id);
     setSubview('ledger');
-    setPayAmt(c.balance > 0 ? String(c.balance) : '');
+    setPayAmt(acc.status === 'DEBIT' ? String(acc.absAmount) : '');
     setPayNote('Cash received');
-    setShowManageOptions(false);
-    setEnableEntryDelete(false);
+    setEditName(c.name);
+    setEditPhone(c.phone);
+    setShowCustomMsg(false);
+    setCustomMsgTouched(false);
+    setCustomMsgDraft(
+      buildCustomerShareMessage({
+        businessName: displayShop,
+        customer: c,
+        ledgerUrl: c.shareUrl || '[Live link generated on Share]',
+        template: customShareTemplate,
+      })
+    );
+  };
+
+  const openCustomerSettings = (c: Customer) => {
+    setEditName(c.name);
+    setEditPhone(c.phone);
+    setSubview('settings');
   };
 
   const handleSavePayment = (e: React.FormEvent) => {
@@ -87,25 +162,114 @@ export const KhataView: React.FC<KhataViewProps> = ({
     setSubview('ledger');
   };
 
-  const getWhatsAppUrl = (c: Customer) => {
-    const portalUrl = `https://khatapos.app/khata/${c.portalCode}`;
-    const message = [
-      `Assalam-o-Alaikum ${c.name},`,
-      `${displayShop} par aapka maujooda Khata Balance: *Rs. ${c.balance}* hai.`,
-      `Apne poore ration aur hisab ki tafseel dekhne ke liye is link par click karein:`,
-      portalUrl,
-    ].join('\n');
-    return `https://wa.me/${formatWaPhone(c.phone)}?text=${encodeURIComponent(message)}`;
+  const handleSaveCustomerProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCustomer) return;
+    const trimmedName = editName.trim();
+    const trimmedPhone = editPhone.trim();
+    if (!trimmedName) {
+      onNotify('Enter customer name');
+      return;
+    }
+    if (trimmedPhone && !isValidPhone(trimmedPhone)) {
+      onNotify('Enter a valid phone number (7-15 digits) or leave blank');
+      return;
+    }
+    onUpdateCustomer(activeCustomer.id, trimmedName, trimmedPhone);
+    setSubview('ledger');
+  };
+
+  const triggerExternalUri = (uri: string, openBlank: boolean) => {
+    const a = document.createElement('a');
+    a.href = uri;
+    if (openBlank) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleShareCustomerLedger = async (customer: Customer) => {
+    setShareBusy(true);
+    try {
+      let liveUrl = customer.shareUrl || null;
+      if (!offline) {
+        liveUrl = await onEnsureShareLink(customer.id, false);
+      } else if (!liveUrl) {
+        onNotify('Connect to internet & sync first to generate a live web ledger link');
+        return;
+      } else if (pendingSync > 0) {
+        onNotify('Offline: sharing last synced link (go online to sync new changes)');
+      }
+
+      if (!liveUrl) {
+        onNotify('Could not generate live ledger link. Check your connection.');
+        return;
+      }
+
+      let finalMessage: string;
+      if (customMsgTouched && customMsgDraft.trim()) {
+        finalMessage = customMsgDraft.replace(
+          /\[Live link generated on Share\]/g,
+          liveUrl
+        );
+        if (!finalMessage.includes(liveUrl)) {
+          finalMessage = `${finalMessage.trim()}\n\n${liveUrl}`;
+        }
+      } else {
+        finalMessage = buildCustomerShareMessage({
+          businessName: displayShop,
+          customer,
+          ledgerUrl: liveUrl,
+          template: customShareTemplate,
+        });
+      }
+
+      if (sharingPreference === 'sms') {
+        const cleanDigits = formatWaPhone(customer.phone) || customer.phone.replace(/[^\d+]/g, '');
+        const smsUri = `sms:${cleanDigits}?body=${encodeURIComponent(finalMessage)}`;
+        triggerExternalUri(smsUri, false);
+      } else {
+        const waUri = `https://wa.me/${formatWaPhone(customer.phone)}?text=${encodeURIComponent(finalMessage)}`;
+        triggerExternalUri(waUri, true);
+      }
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const handleCopyShareUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(true);
+      onNotify('Personal ledger link copied');
+      window.setTimeout(() => setLinkCopied(false), 1800);
+    } catch {
+      onNotify('Copy failed — select and copy link manually');
+    }
+  };
+
+  const balanceToneClass = (status: 'CREDIT' | 'DEBIT' | 'ZERO') => {
+    if (status === 'CREDIT') return 'text-emerald-700';
+    if (status === 'DEBIT') return 'text-rose-600';
+    return 'text-slate-600';
   };
 
   return (
     <div className="space-y-4">
       <div className="bg-rose-600 text-white rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
         <div>
-          <p className="text-xs font-medium text-rose-100">Total Market Udhar (Lena Hai)</p>
+          <p className="text-xs font-medium text-rose-100">Total Market Udhar (Debit Receivables)</p>
           <p className="text-2xl sm:text-3xl font-extrabold tabular-nums mt-1">
             Rs. {totalUdhar.toLocaleString()}
           </p>
+          {totalAdvanceCredit > 0 && (
+            <p className="text-[11px] font-semibold text-rose-100 mt-1 tabular-nums">
+              Customer Advance Credit Held: Rs. {totalAdvanceCredit.toLocaleString()}
+            </p>
+          )}
         </div>
         <button
           type="button"
@@ -124,7 +288,7 @@ export const KhataView: React.FC<KhataViewProps> = ({
           </div>
           <h3 className="text-base font-bold text-slate-900">No Customers Added Yet</h3>
           <p className="text-xs text-slate-500 mt-1 max-w-xs mx-auto">
-            Add your regular customers to track Udhar bills, cash payments, and WhatsApp Khata reminders.
+            Add your regular customers to track Udhar bills, advance credit, cash payments, and live shared ledgers.
           </p>
           <button
             type="button"
@@ -154,42 +318,40 @@ export const KhataView: React.FC<KhataViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filtered.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => openDetail(c)}
-                  className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
-                >
-                  <div className="min-w-0">
-                    <div className="font-bold text-slate-900 truncate">{c.name}</div>
-                    <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                      {c.phone} <span aria-hidden="true">·</span> {c.ledger.length} entries
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <div className="text-right">
-                      <div
-                        className={`text-base font-extrabold tabular-nums ${
-                          c.balance > 0 ? 'text-rose-600' : 'text-emerald-700'
-                        }`}
-                      >
-                        Rs. {c.balance.toLocaleString()}
-                      </div>
-                      <div className="text-[11px] font-medium text-slate-500">
-                        {c.balance > 0 ? 'Due' : 'Settled'}
+              {filtered.map((c) => {
+                const acc = computeCustomerAccounting(c);
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => openDetail(c)}
+                    className={`w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl flex items-center justify-between gap-3 transition-all active:scale-[0.99] ${
+                      compact ? 'p-3' : 'p-4'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 truncate">{c.name}</div>
+                      <div className="text-xs text-slate-500 mt-0.5 tabular-nums truncate">
+                        {c.phone ? c.phone : 'No phone added'} <span aria-hidden="true">·</span> {c.ledger.length} entries
                       </div>
                     </div>
-                    <ChevronRight className="w-4 h-4 text-slate-400" />
-                  </div>
-                </button>
-              ))}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right">
+                        <div className={`text-base font-extrabold tabular-nums ${balanceToneClass(acc.status)}`}>
+                          {formatPlainRupees(acc.netBalance)}
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400" />
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           )}
         </>
       )}
 
-      {activeCustomer && (
+      {activeCustomer && activeAccounting && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/50 backdrop-blur-xs"
           onClick={() => setActiveCustomerId(null)}
@@ -197,45 +359,73 @@ export const KhataView: React.FC<KhataViewProps> = ({
           aria-modal="true"
         >
           <div
-            className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-2xl max-h-[90dvh] overflow-y-auto"
+            className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-2xl max-h-[92dvh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
 
             {subview === 'ledger' && (
               <>
+                {/* Header with Customer Settings Gear Icon in upper-right corner */}
                 <div className="flex items-start justify-between gap-3 mb-4">
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900">{activeCustomer.name}</h3>
+                  <div className="min-w-0">
+                    <h3 className="text-lg font-bold text-slate-900 truncate">{activeCustomer.name}</h3>
                     <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-                      {activeCustomer.phone} <span aria-hidden="true">·</span> ID {activeCustomer.portalCode}
+                      {activeCustomer.phone ? `${activeCustomer.phone}` : 'No phone added'}{' '}
+                      <span aria-hidden="true">·</span> ID {activeCustomer.portalCode}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveCustomerId(null)}
-                    aria-label="Close customer details"
-                    className="min-h-[44px] min-w-[44px] -mr-2 -mt-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-1 -mr-2 -mt-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openCustomerSettings(activeCustomer)}
+                      aria-label="Customer Settings"
+                      title="Customer Settings"
+                      className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                    >
+                      <Settings className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveCustomerId(null)}
+                      aria-label="Close customer details"
+                      className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-center mb-4">
-                  <span className="text-xs font-medium text-slate-500">Total Remaining Balance</span>
+                {/* Simplified Net Balance Card (Green positive / Red negative / Neutral zero, no CREDIT/DEBIT text) */}
+                <div
+                  className={`border rounded-2xl p-4 text-center mb-4 ${
+                    activeAccounting.status === 'CREDIT'
+                      ? 'bg-emerald-50/70 border-emerald-200'
+                      : activeAccounting.status === 'DEBIT'
+                        ? 'bg-rose-50/60 border-rose-200'
+                        : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <span className="text-xs font-semibold text-slate-500">
+                    Current Balance
+                  </span>
                   <div
-                    className={`text-3xl font-extrabold tabular-nums mt-1 ${
-                      activeCustomer.balance > 0 ? 'text-rose-600' : 'text-emerald-700'
-                    }`}
+                    className={`text-3xl sm:text-4xl font-extrabold tabular-nums mt-1 ${balanceToneClass(
+                      activeAccounting.status
+                    )}`}
                   >
-                    Rs. {activeCustomer.balance.toLocaleString()}
+                    {formatPlainRupees(activeAccounting.netBalance)}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 mt-4">
                     <button
                       type="button"
                       onClick={() => {
-                        setPayAmt(activeCustomer.balance > 0 ? String(activeCustomer.balance) : '');
+                        setPayAmt(
+                          activeAccounting.status === 'DEBIT'
+                            ? String(activeAccounting.absAmount)
+                            : ''
+                        );
                         setSubview('payment');
                       }}
                       className="min-h-[44px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
@@ -243,38 +433,111 @@ export const KhataView: React.FC<KhataViewProps> = ({
                       <Plus className="w-4 h-4" />
                       <span>Receive Cash</span>
                     </button>
-                    <a
-                      href={getWhatsAppUrl(activeCustomer)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[44px] px-3 py-2 bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs sm:text-sm font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+
+                    <button
+                      type="button"
+                      disabled={shareBusy}
+                      onClick={() => handleShareCustomerLedger(activeCustomer)}
+                      className={`min-h-[44px] px-3 py-2 text-white text-xs sm:text-sm font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 ${
+                        sharingPreference === 'sms'
+                          ? 'bg-blue-600 hover:bg-blue-700'
+                          : 'bg-[#25D366] hover:bg-[#1ebe5d]'
+                      }`}
                     >
-                      <MessageCircle className="w-4 h-4" />
-                      <span>WhatsApp Link</span>
-                    </a>
+                      {sharingPreference === 'sms' ? (
+                        <>
+                          <MessageSquare className="w-4 h-4" />
+                          <span>{shareBusy ? 'Preparing...' : 'SMS Ledger'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <MessageCircle className="w-4 h-4" />
+                          <span>{shareBusy ? 'Preparing...' : 'WhatsApp'}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Optional Custom Message Composer right alongside Share */}
+                  <div className="mt-2.5 text-left">
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomMsg((prev) => !prev)}
+                      className="w-full min-h-[36px] px-3 py-1.5 bg-white/80 hover:bg-white border border-slate-200/80 rounded-xl text-xs font-semibold text-slate-600 flex items-center justify-between transition-colors"
+                    >
+                      <span>Optional Customer Message ({sharingPreference === 'sms' ? 'SMS' : 'WhatsApp'})</span>
+                      {showCustomMsg ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    {showCustomMsg && (
+                      <div className="mt-2 p-3 bg-white border border-slate-200 rounded-xl space-y-2">
+                        <textarea
+                          rows={4}
+                          value={customMsgDraft}
+                          onChange={(e) => {
+                            setCustomMsgDraft(e.target.value);
+                            setCustomMsgTouched(true);
+                          }}
+                          className="w-full p-2.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600 leading-relaxed"
+                          aria-label="Custom customer message"
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomMsgTouched(false);
+                              setCustomMsgDraft(
+                                buildCustomerShareMessage({
+                                  businessName: displayShop,
+                                  customer: activeCustomer,
+                                  ledgerUrl: activeCustomer.shareUrl || '[Live link generated on Share]',
+                                  template: customShareTemplate,
+                                })
+                              );
+                            }}
+                            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline underline-offset-2"
+                          >
+                            Reset Default Template
+                          </button>
+                          <button
+                            type="button"
+                            disabled={shareBusy}
+                            onClick={() => handleShareCustomerLedger(activeCustomer)}
+                            className="min-h-[34px] px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>Send via {sharingPreference === 'sms' ? 'SMS' : 'WhatsApp'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <button
                     type="button"
                     onClick={() => setSubview('portal')}
-                    className="w-full min-h-[44px] mt-2 px-3 py-2 bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+                    className="w-full min-h-[42px] mt-2 px-3 py-2 bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
                   >
                     <Eye className="w-4 h-4" />
-                    <span>Preview Customer View (جو کسٹمر کو دکھے گا)</span>
+                    <span>Preview Customer View</span>
                   </button>
                 </div>
 
                 <h4 className="text-xs font-semibold text-slate-500 mb-2.5">
-                  Itemized Ration & Payment History
+                  Itemized Ration &amp; Payment History ({activeAccounting.computedLedger.length})
                 </h4>
 
-                {activeCustomer.ledger.length === 0 ? (
+                {activeAccounting.computedLedger.length === 0 ? (
                   <p className="text-sm text-slate-500 py-4 text-center">No transactions yet.</p>
                 ) : (
                   <div className="space-y-2.5">
-                    {activeCustomer.ledger.map((entry) => (
+                    {activeAccounting.computedLedger.map((entry, idx) => (
                       <div
-                        key={entry.id}
+                        key={`${entry.id}-${idx}`}
                         className="border border-slate-200 rounded-xl p-3.5 bg-white"
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -285,34 +548,27 @@ export const KhataView: React.FC<KhataViewProps> = ({
                           >
                             {entry.type === 'bill' ? 'Ration Taken (Udhar)' : 'Payment Received'}
                           </span>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`text-sm font-extrabold tabular-nums ${
-                                entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
-                              }`}
-                            >
-                              {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
-                            </span>
-                            {enableEntryDelete && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPendingWarning({
-                                    type: 'delete-entry',
-                                    customer: activeCustomer,
-                                    entry,
-                                  })
-                                }
-                                aria-label="Remove entry"
-                                className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-rose-600 bg-rose-50 hover:bg-rose-100 transition-colors"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
+                          <span
+                            className={`text-sm font-extrabold tabular-nums ${
+                              entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
+                            }`}
+                          >
+                            {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
+                          </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                          {formatDate(entry.date)}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 mt-1 tabular-nums">
+                          <span>{formatDate(entry.date)}</span>
+                          <span
+                            className={`font-bold px-2 py-0.5 rounded-full ${
+                              entry.runningStatus === 'CREDIT'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : entry.runningStatus === 'DEBIT'
+                                  ? 'bg-rose-50 text-rose-600'
+                                  : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            Bal: {formatPlainRupees(entry.runningNetBalance)}
+                          </span>
                         </div>
                         {entry.items && entry.items.length > 0 ? (
                           <div className="mt-2 pt-2 border-t border-dashed border-slate-200 space-y-1 text-xs text-slate-700">
@@ -334,79 +590,6 @@ export const KhataView: React.FC<KhataViewProps> = ({
                     ))}
                   </div>
                 )}
-
-                {/* Hidden/Collapsed Manage & Delete Options (never exposed upfront) */}
-                <div className="mt-5 pt-3 border-t border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowManageOptions((prev) => {
-                        const next = !prev;
-                        if (!next) setEnableEntryDelete(false);
-                        return next;
-                      });
-                    }}
-                    className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
-                  >
-                    <span>Advanced / Delete Options</span>
-                    {showManageOptions ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
-                  </button>
-
-                  {showManageOptions && (
-                    <div className="mt-2.5 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
-                      {activeCustomer.ledger.length > 0 && (
-                        <label className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
-                          <span>Allow deleting individual Khata entries</span>
-                          <input
-                            type="checkbox"
-                            checked={enableEntryDelete}
-                            onChange={(e) => setEnableEntryDelete(e.target.checked)}
-                            className="w-4 h-4 accent-rose-600 rounded"
-                          />
-                        </label>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                        {(activeCustomer.ledger.length > 0 || activeCustomer.balance > 0) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPendingWarning({
-                                type: 'clear-khata',
-                                customer: activeCustomer,
-                              })
-                            }
-                            className="min-h-[42px] px-3 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>Clear Khata (Rs. 0)...</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPendingWarning({
-                              type: 'delete-customer',
-                              customer: activeCustomer,
-                            })
-                          }
-                          className={`min-h-[42px] px-3 py-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors ${
-                            activeCustomer.ledger.length === 0 && activeCustomer.balance === 0
-                              ? 'sm:col-span-2'
-                              : ''
-                          }`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete Customer...</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
               </>
             )}
 
@@ -425,10 +608,12 @@ export const KhataView: React.FC<KhataViewProps> = ({
                   <div className="w-12" />
                 </div>
 
-                <div className="p-3 bg-slate-50 rounded-xl text-sm text-slate-700">
-                  Customer: <strong>{activeCustomer.name}</strong>{' '}
-                  <span className="text-slate-500 tabular-nums">
-                    (Due: Rs. {activeCustomer.balance.toLocaleString()})
+                <div className="p-3 bg-slate-50 rounded-xl text-sm text-slate-700 flex items-center justify-between gap-2">
+                  <span>
+                    Customer: <strong>{activeCustomer.name}</strong>
+                  </span>
+                  <span className={`text-sm font-extrabold tabular-nums ${balanceToneClass(activeAccounting.status)}`}>
+                    {formatPlainRupees(activeAccounting.netBalance)}
                   </span>
                 </div>
 
@@ -473,7 +658,7 @@ export const KhataView: React.FC<KhataViewProps> = ({
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <span className="text-xs font-semibold text-blue-700">Customer Read-Only View</span>
+                    <span className="text-xs font-semibold text-emerald-700">Customer Read-Only Portal Preview</span>
                     <h3 className="text-lg font-bold text-slate-900">{displayShop} · Khata</h3>
                   </div>
                   <button
@@ -486,40 +671,79 @@ export const KhataView: React.FC<KhataViewProps> = ({
                   </button>
                 </div>
 
-                <div className="bg-blue-700 text-white rounded-2xl p-4">
-                  <div className="text-xs text-blue-100">Customer: {activeCustomer.name}</div>
-                  <div className="text-3xl font-extrabold tabular-nums mt-1">
-                    Rs. {activeCustomer.balance.toLocaleString()}
+                <div
+                  className={`border rounded-2xl p-4 text-center ${
+                    activeAccounting.status === 'CREDIT'
+                      ? 'bg-emerald-50 border-emerald-200'
+                      : activeAccounting.status === 'DEBIT'
+                        ? 'bg-rose-50 border-rose-200'
+                        : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-slate-600">
+                    {activeCustomer.name} <span aria-hidden="true">·</span> ID {activeCustomer.portalCode}
                   </div>
-                  <div className="text-xs text-blue-100 mt-0.5">Live Updated Statement</div>
+                  <div
+                    className={`text-3xl font-extrabold tabular-nums mt-1 ${balanceToneClass(
+                      activeAccounting.status
+                    )}`}
+                  >
+                    {formatPlainRupees(activeAccounting.netBalance)}
+                  </div>
                 </div>
 
-                <p className="text-xs text-slate-500">
-                  Jab aap WhatsApp par link bhejeinge, customer apne mobile browser mein bilkul yehi saaf hisab dekh sakega:
-                </p>
+                {activeCustomer.shareUrl && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-600 truncate font-mono">
+                      {activeCustomer.shareUrl}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyShareUrl(activeCustomer.shareUrl!)}
+                        className="min-h-[34px] px-2.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 inline-flex items-center gap-1"
+                      >
+                        {linkCopied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{linkCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                      <a
+                        href={activeCustomer.shareUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[34px] px-2.5 bg-emerald-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open</span>
+                      </a>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-2.5">
-                  {activeCustomer.ledger.length === 0 ? (
+                  {activeAccounting.computedLedger.length === 0 ? (
                     <p className="text-sm text-slate-500 text-center py-4">No entries recorded.</p>
                   ) : (
-                    activeCustomer.ledger.map((entry) => (
-                      <div key={entry.id} className="border border-slate-200 rounded-xl p-3.5">
+                    activeAccounting.computedLedger.map((entry, idx) => (
+                      <div key={`${entry.id}-${idx}`} className="border border-slate-200 rounded-xl p-3.5">
                         <div className="flex items-center justify-between">
                           <span className="text-sm font-bold text-slate-900">
-                            {entry.type === 'bill' ? 'Grocery Bill' : 'Cash Paid'}
+                            {entry.type === 'bill' ? 'Ration Taken (Udhar)' : 'Payment Received'}
                           </span>
                           <span
                             className={`text-sm font-extrabold tabular-nums ${
                               entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
                             }`}
                           >
-                            Rs. {entry.amount.toLocaleString()}
+                            {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 tabular-nums">
-                          {formatDate(entry.date)}
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums mt-0.5">
+                          <span>{formatDate(entry.date)}</span>
+                          <span className={`font-bold ${balanceToneClass(entry.runningStatus)}`}>
+                            Bal: {formatPlainRupees(entry.runningNetBalance)}
+                          </span>
                         </div>
-                        {entry.items && entry.items.length > 0 && (
+                        {entry.items && entry.items.length > 0 ? (
                           <ul className="mt-2 space-y-0.5 text-xs text-slate-700">
                             {entry.items.map((item, idx) => (
                               <li key={idx}>
@@ -527,6 +751,8 @@ export const KhataView: React.FC<KhataViewProps> = ({
                               </li>
                             ))}
                           </ul>
+                        ) : (
+                          entry.note && <p className="text-xs text-slate-600 mt-1">{entry.note}</p>
                         )}
                       </div>
                     ))
@@ -542,56 +768,223 @@ export const KhataView: React.FC<KhataViewProps> = ({
                 </button>
               </div>
             )}
+
+            {subview === 'settings' && (
+              <div className="space-y-5">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setSubview('ledger')}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-slate-900"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Back</span>
+                  </button>
+                  <h3 className="text-base font-bold text-slate-900">Customer Settings</h3>
+                  <div className="w-12" />
+                </div>
+
+                {/* Editable Customer Information */}
+                <form
+                  onSubmit={handleSaveCustomerProfile}
+                  className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-3"
+                >
+                  <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wide">
+                    Customer Details
+                  </h4>
+
+                  <div>
+                    <label htmlFor="cust-edit-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Customer Name
+                    </label>
+                    <input
+                      id="cust-edit-name"
+                      type="text"
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="cust-edit-phone" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Phone Number <span className="text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    <input
+                      id="cust-edit-phone"
+                      type="tel"
+                      value={editPhone}
+                      onChange={(e) => setEditPhone(e.target.value)}
+                      placeholder="Optional (for direct WhatsApp / SMS)"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="cust-readonly-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Customer ID (Read-Only)
+                    </label>
+                    <input
+                      id="cust-readonly-id"
+                      type="text"
+                      readOnly
+                      disabled
+                      value={`${activeCustomer.portalCode} (${activeCustomer.id})`}
+                      className="w-full min-h-[42px] px-3.5 py-2 text-xs font-mono bg-slate-100 text-slate-500 border border-slate-200 rounded-xl cursor-not-allowed"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm rounded-xl transition-colors"
+                  >
+                    Save Changes
+                  </button>
+                </form>
+
+                {/* Personal Ledger Link Security & Revocation */}
+                <div className="p-4 bg-white border border-slate-200 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wide">
+                      Personal Ledger Link
+                    </h4>
+                    <span
+                      className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                        activeCustomer.shareUrl
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-slate-100 text-slate-500'
+                      }`}
+                    >
+                      {activeCustomer.shareUrl ? 'Active' : 'Not Generated'}
+                    </span>
+                  </div>
+
+                  {activeCustomer.shareUrl ? (
+                    <div className="space-y-2.5">
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-mono text-slate-600 break-all">
+                        {activeCustomer.shareUrl}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyShareUrl(activeCustomer.shareUrl!)}
+                          className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy Link</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingWarning({
+                              type: 'regenerate-link',
+                              customer: activeCustomer,
+                            })
+                          }
+                          className="min-h-[40px] px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>New Link</span>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingWarning({
+                            type: 'revoke-link',
+                            customer: activeCustomer,
+                          })
+                        }
+                        className="w-full min-h-[40px] px-3 py-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5"
+                      >
+                        <ShieldOff className="w-3.5 h-3.5" />
+                        <span>Revoke Shared Link</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={offline}
+                      onClick={async () => {
+                        const url = await onEnsureShareLink(activeCustomer.id, false);
+                        if (url) onNotify('Personal ledger link generated');
+                      }}
+                      className="w-full min-h-[42px] px-3 py-2 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 text-emerald-800 text-xs font-semibold rounded-xl"
+                    >
+                      {offline ? 'Go Online to Generate Live Link' : 'Generate Personal Ledger Link'}
+                    </button>
+                  )}
+                </div>
+
+                {/* ACCOUNT MANAGEMENT Section (Protected by Owner Security Auth Gate) */}
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                      ACCOUNT MANAGEMENT
+                    </h4>
+                    <span
+                      className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        securityConfigured
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>{securityConfigured ? 'PIN / Biometric Protected' : 'Setup Required'}</span>
+                    </span>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onRequestClearKhata(activeCustomer)}
+                      className="w-full min-h-[44px] px-3 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>Clear Customer Khata</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onRequestDeleteCustomer(activeCustomer)}
+                      className="w-full min-h-[44px] px-3 py-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete Customer</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {pendingWarning?.type === 'delete-customer' && (
+      {pendingWarning?.type === 'revoke-link' && (
         <DeleteWarningModal
-          title={`Delete Customer "${pendingWarning.customer.name}"?`}
-          warningMessage={
-            pendingWarning.customer.balance > 0
-              ? `Warning: "${pendingWarning.customer.name}" still has an unpaid Khata balance of Rs. ${pendingWarning.customer.balance.toLocaleString()}! Deleting this customer will permanently erase their account and all ${pendingWarning.customer.ledger.length} Khata records.`
-              : `This will permanently delete "${pendingWarning.customer.name}" and all ${pendingWarning.customer.ledger.length} Khata entries from your store.`
-          }
-          confirmLabel="Delete Customer"
+          title={`Revoke Shared Link for "${pendingWarning.customer.name}"?`}
+          warningMessage="Anyone holding the existing personal ledger link will immediately lose access. You can generate a new link later whenever needed."
+          confirmLabel="Revoke Link"
           onCancel={() => setPendingWarning(null)}
-          onConfirm={() => {
-            onDeleteCustomer(pendingWarning.customer.id);
+          onConfirm={async () => {
+            const targetId = pendingWarning.customer.id;
             setPendingWarning(null);
-            setActiveCustomerId(null);
+            await onRevokeShareLink(targetId);
           }}
         />
       )}
 
-      {pendingWarning?.type === 'clear-khata' && (
+      {pendingWarning?.type === 'regenerate-link' && (
         <DeleteWarningModal
-          title={`Clear Khata for "${pendingWarning.customer.name}"?`}
-          warningMessage={`Warning: This will erase all ${pendingWarning.customer.ledger.length} ration & payment entries and reset "${pendingWarning.customer.name}"'s due balance (currently Rs. ${pendingWarning.customer.balance.toLocaleString()}) to Rs. 0. The customer profile will remain.`}
-          confirmLabel="Clear Khata"
+          title={`Generate Replacement Link for "${pendingWarning.customer.name}"?`}
+          warningMessage="Generating a new link will immediately revoke the old link and issue a fresh private token URL."
+          confirmLabel="Generate New Link"
           onCancel={() => setPendingWarning(null)}
-          onConfirm={() => {
-            onClearKhata(pendingWarning.customer.id);
+          onConfirm={async () => {
+            const targetId = pendingWarning.customer.id;
             setPendingWarning(null);
-            setShowManageOptions(false);
-            setEnableEntryDelete(false);
-          }}
-        />
-      )}
-
-      {pendingWarning?.type === 'delete-entry' && (
-        <DeleteWarningModal
-          title="Delete Khata Entry?"
-          warningMessage={`You are removing a ${
-            pendingWarning.entry.type === 'bill' ? 'Ration (Udhar)' : 'Payment Received'
-          } entry of Rs. ${pendingWarning.entry.amount.toLocaleString()} dated ${formatDate(
-            pendingWarning.entry.date
-          )}. ${pendingWarning.customer.name}'s Khata balance will be recalculated automatically.`}
-          confirmLabel="Delete Entry"
-          onCancel={() => setPendingWarning(null)}
-          onConfirm={() => {
-            onDeleteLedgerEntry(pendingWarning.customer.id, pendingWarning.entry.id);
-            setPendingWarning(null);
+            await onEnsureShareLink(targetId, true);
+            onNotify('New personal ledger link generated');
           }}
         />
       )}

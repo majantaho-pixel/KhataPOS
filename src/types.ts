@@ -1,5 +1,22 @@
 export type ProductType = 'loose' | 'packed';
 
+export type SharingPreference = 'whatsapp' | 'sms';
+
+export type BalanceStatus = 'CREDIT' | 'DEBIT' | 'ZERO';
+
+export type AppLanguage = 'en' | 'ur';
+export type AppDensity = 'comfortable' | 'compact';
+
+export interface SecuritySettings {
+  pinHash?: string | null;
+  biometricEnabled?: boolean;
+  webCredentialId?: string | null;
+  appLockEnabled?: boolean;
+  recoveryCodeHash?: string | null;
+  failedAttempts?: number;
+  lockoutUntil?: number;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -29,9 +46,12 @@ export interface Customer {
   id: string;
   name: string;
   phone: string;
+  /** Net balance = Total Payments Received - Total Goods/Services Supplied. Positive = CREDIT, Negative = DEBIT, 0 = ZERO. */
   balance: number;
   portalCode: string;
   ledger: LedgerEntry[];
+  shareToken?: string | null;
+  shareUrl?: string | null;
 }
 
 export type PaymentMode = 'Cash' | 'Online' | 'Udhar';
@@ -55,6 +75,7 @@ export interface Bill {
   customerName: string;
   customerId?: string | null;
   total: number;
+  paidAmount?: number;
   totalProfit?: number;
   items: BillItem[];
 }
@@ -72,7 +93,15 @@ export interface CartItem {
 }
 
 export interface KiranaAppState {
+  storeId?: string;
+  syncSecret?: string;
   shopName?: string;
+  sharingPreference?: SharingPreference;
+  customShareTemplate?: string;
+  cloudServerUrl?: string;
+  language?: AppLanguage;
+  appearanceDensity?: AppDensity;
+  security?: SecuritySettings;
   products: Product[];
   customers: Customer[];
   bills: Bill[];
@@ -81,3 +110,12 @@ export interface KiranaAppState {
 }
 
 export type TabId = 'pos' | 'khata' | 'stock' | 'dashboard' | 'settings';
+
+export type SettingsSubScreen =
+  | 'menu'
+  | 'profit'
+  | 'history'
+  | 'backup'
+  | 'sharing'
+  | 'security'
+  | 'preferences';
