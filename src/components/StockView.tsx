@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Search, Plus, X, Trash2 } from 'lucide-react';
+import { Search, Plus, X, Trash2, ChevronDown, ChevronUp, Package } from 'lucide-react';
 import { Product, ProductType } from '../types';
 import { formatWeight } from '../data/defaultData';
+import { DeleteWarningModal } from './DeleteWarningModal';
 
 interface StockViewProps {
   products: Product[];
@@ -21,7 +22,8 @@ export const StockView: React.FC<StockViewProps> = ({
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StockFilter>('all');
   const [editingProduct, setEditingProduct] = useState<Product | 'new' | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showAdvancedDelete, setShowAdvancedDelete] = useState(false);
+  const [pendingDeleteProduct, setPendingDeleteProduct] = useState<Product | null>(null);
 
   const [formName, setFormName] = useState('');
   const [formType, setFormType] = useState<ProductType>('loose');
@@ -42,7 +44,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const openModal = (p: Product | 'new') => {
     setEditingProduct(p);
-    setConfirmDelete(false);
+    setShowAdvancedDelete(false);
     if (p === 'new') {
       setFormName('');
       setFormType('loose');
@@ -63,7 +65,7 @@ export const StockView: React.FC<StockViewProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const price = parseFloat(formPrice) || 0;
-    const costPrice = parseFloat(formCostPrice);
+    const costPrice = formCostPrice.trim() === '' ? 0 : parseFloat(formCostPrice);
     const stock = parseFloat(formStock) || 0;
     const lowLimit = parseFloat(formLowLimit) || 5;
     if (!formName.trim() || price <= 0) {
@@ -99,7 +101,7 @@ export const StockView: React.FC<StockViewProps> = ({
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-slate-900">Inventory ({products.length})</h2>
-          <p className="text-xs text-slate-500">Tap any item to edit rates, cost, stock, or delete</p>
+          <p className="text-xs text-slate-500">Tap any item to update price, cost, or stock</p>
         </div>
         <button
           type="button"
@@ -111,81 +113,103 @@ export const StockView: React.FC<StockViewProps> = ({
         </button>
       </div>
 
-      <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search inventory..."
-          className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
-        />
-      </div>
-
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {(
-          [
-            { id: 'all', label: 'All' },
-            { id: 'low', label: `Low Stock (${lowCount})` },
-            { id: 'loose', label: 'Loose / KG' },
-            { id: 'packed', label: 'Packed / Item' },
-          ] as { id: StockFilter; label: string }[]
-        ).map((tab) => (
+      {products.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-3">
+            <Package className="w-6 h-6" />
+          </div>
+          <h3 className="text-base font-bold text-slate-900">No Products Added Yet</h3>
+          <p className="text-xs text-slate-500 mt-1 max-w-xs mx-auto">
+            Add your own shop items with Per KG or Per Item pricing, cost price, and stock.
+          </p>
           <button
-            key={tab.id}
             type="button"
-            onClick={() => setFilter(tab.id)}
-            className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
-              filter === tab.id
-                ? 'bg-emerald-600 text-white border-emerald-600'
-                : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
-            }`}
+            onClick={() => openModal('new')}
+            className="mt-4 min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl inline-flex items-center gap-2 transition-colors"
           >
-            {tab.label}
+            <Plus className="w-4 h-4" />
+            <span>Add First Product</span>
           </button>
-        ))}
-      </div>
-
-      {filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-          No inventory items match this filter.
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {filtered.map((p) => {
-            const isLoose = p.type === 'loose';
-            const isLow = p.stock <= p.lowLimit;
-            return (
+        <>
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search inventory..."
+              className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'low', label: `Low Stock (${lowCount})` },
+                { id: 'loose', label: 'Loose / KG' },
+                { id: 'packed', label: 'Packed / Item' },
+              ] as { id: StockFilter; label: string }[]
+            ).map((tab) => (
               <button
-                key={p.id}
+                key={tab.id}
                 type="button"
-                onClick={() => openModal(p)}
-                className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
+                onClick={() => setFilter(tab.id)}
+                className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                  filter === tab.id
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                }`}
               >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-slate-500 tabular-nums">
-                    {isLoose ? 'Per KG' : 'Per Item'} <span aria-hidden="true">·</span> Sale Rs.{' '}
-                    {p.price}
-                    <span aria-hidden="true"> · </span>Cost Rs. {p.costPrice}
-                  </div>
-                  <div className="font-bold text-slate-900 truncate mt-0.5">{p.name}</div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div
-                    className={`text-sm font-bold tabular-nums ${
-                      isLow ? 'text-rose-600' : 'text-slate-900'
-                    }`}
-                  >
-                    {isLoose ? formatWeight(p.stock) : `${p.stock} pcs`}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {isLow ? 'Low stock' : 'Tap to edit'}
-                  </div>
-                </div>
+                {tab.label}
               </button>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+
+          {filtered.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
+              No inventory items match this filter.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {filtered.map((p) => {
+                const isLoose = p.type === 'loose';
+                const isLow = p.stock <= p.lowLimit;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => openModal(p)}
+                    className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-slate-500 tabular-nums">
+                        {isLoose ? 'Per KG' : 'Per Item'} <span aria-hidden="true">·</span> Sale Rs.{' '}
+                        {p.price}
+                        <span aria-hidden="true"> · </span>Cost Rs. {p.costPrice}
+                      </div>
+                      <div className="font-bold text-slate-900 truncate mt-0.5">{p.name}</div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`text-sm font-bold tabular-nums ${
+                          isLow ? 'text-rose-600' : 'text-slate-900'
+                        }`}
+                      >
+                        {isLoose ? formatWeight(p.stock) : `${p.stock} pcs`}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {isLow ? 'Low stock' : 'Tap to edit'}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
 
       {editingProduct && (
@@ -224,7 +248,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   type="text"
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
-                  placeholder="e.g. Daal Masoor"
+                  placeholder="e.g. Chini (Sugar), Cooking Oil 1L"
                   className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
@@ -343,34 +367,32 @@ export const StockView: React.FC<StockViewProps> = ({
               </button>
 
               {editingProduct !== 'new' && (
-                <div className="pt-2 border-t border-slate-100">
-                  {!confirmDelete ? (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(true)}
-                      className="w-full min-h-[44px] text-rose-600 bg-rose-50 hover:bg-rose-100 font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span>Delete Product</span>
-                    </button>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-2">
+                <div className="pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedDelete((prev) => !prev)}
+                    className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+                  >
+                    <span>Advanced / Remove Product</span>
+                    {showAdvancedDelete ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  {showAdvancedDelete && (
+                    <div className="mt-2 p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
+                      <p className="text-[11px] text-rose-800 mb-2">
+                        Removing a product takes it out of your active POS billing and stock list.
+                      </p>
                       <button
                         type="button"
-                        onClick={() => {
-                          onDeleteProduct(editingProduct.id);
-                          setEditingProduct(null);
-                        }}
-                        className="min-h-[44px] bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm rounded-xl"
+                        onClick={() => setPendingDeleteProduct(editingProduct)}
+                        className="w-full min-h-[40px] bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-lg flex items-center justify-center gap-1.5 transition-colors"
                       >
-                        Confirm Delete
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDelete(false)}
-                        className="min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm rounded-xl"
-                      >
-                        Cancel
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove Product...</span>
                       </button>
                     </div>
                   )}
@@ -379,6 +401,24 @@ export const StockView: React.FC<StockViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {pendingDeleteProduct && (
+        <DeleteWarningModal
+          title={`Delete "${pendingDeleteProduct.name}"?`}
+          warningMessage={`You are about to permanently remove "${pendingDeleteProduct.name}" (Stock: ${
+            pendingDeleteProduct.type === 'loose'
+              ? formatWeight(pendingDeleteProduct.stock)
+              : `${pendingDeleteProduct.stock} pcs`
+          }) from your store inventory and POS billing. Past bills will not be erased.`}
+          confirmLabel="Delete Product"
+          onCancel={() => setPendingDeleteProduct(null)}
+          onConfirm={() => {
+            onDeleteProduct(pendingDeleteProduct.id);
+            setPendingDeleteProduct(null);
+            setEditingProduct(null);
+          }}
+        />
       )}
     </div>
   );

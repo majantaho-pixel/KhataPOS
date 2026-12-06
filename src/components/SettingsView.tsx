@@ -8,13 +8,15 @@ import {
   X,
   RefreshCw,
   Download,
-  RotateCcw,
   Store,
   Sparkles,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { Bill, Product, ProductType } from '../types';
 import { formatWeight } from '../data/defaultData';
 import { PWAInstallButton } from './PWAInstallButton';
+import { DeleteWarningModal } from './DeleteWarningModal';
 
 interface SettingsViewProps {
   shopName: string;
@@ -29,7 +31,7 @@ interface SettingsViewProps {
   onDeleteProduct: (productId: string) => void;
   onSyncNow: () => void;
   onDownloadBackup: () => void;
-  onResetDemo: () => void;
+  onClearAllData: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -62,14 +64,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteProduct,
   onSyncNow,
   onDownloadBackup,
-  onResetDemo,
+  onClearAllData,
   onNotify,
 }) => {
   const [section, setSection] = useState<SettingsSection>('profit');
   const [period, setPeriod] = useState<ProfitPeriod>('monthly');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [shopInput, setShopInput] = useState(shopName);
+
+  // Hidden/collapsed danger zone disclosures (never exposed upfront)
+  const [showModalDelete, setShowModalDelete] = useState(false);
+  const [showStoreDanger, setShowStoreDanger] = useState(false);
+  const [pendingDeleteProduct, setPendingDeleteProduct] = useState<Product | null>(null);
+  const [pendingClearStore, setPendingClearStore] = useState(false);
 
   // Add/Edit Product Modal inside Settings Catalog
   const [modalProduct, setModalProduct] = useState<Product | 'new' | null>(null);
@@ -152,8 +158,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const dailyBills = useMemo(() => bills.filter((b) => isSameDay(b.date)), [bills]);
   const monthlyBills = useMemo(() => bills.filter((b) => isSameMonth(b.date)), [bills]);
 
-  const dailyStats = useMemo(() => computePeriodStats(dailyBills), [dailyBills, productById, productByName]);
-  const monthlyStats = useMemo(() => computePeriodStats(monthlyBills), [monthlyBills, productById, productByName]);
+  const dailyStats = useMemo(
+    () => computePeriodStats(dailyBills),
+    [dailyBills, productById, productByName]
+  );
+  const monthlyStats = useMemo(
+    () => computePeriodStats(monthlyBills),
+    [monthlyBills, productById, productByName]
+  );
 
   const topMarginItems: AggregatedItemStat[] = useMemo(() => {
     const sourceBills =
@@ -222,6 +234,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const openProductModal = (p: Product | 'new') => {
     setModalProduct(p);
+    setShowModalDelete(false);
     if (p === 'new') {
       setFormName('');
       setFormType('loose');
@@ -242,7 +255,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveCatalogProduct = (e: React.FormEvent) => {
     e.preventDefault();
     const price = parseFloat(formPrice) || 0;
-    const costPrice = parseFloat(formCostPrice);
+    const costPrice = formCostPrice.trim() === '' ? 0 : parseFloat(formCostPrice);
     const stock = parseFloat(formStock) || 0;
     const lowLimit = parseFloat(formLowLimit) || 5;
 
@@ -438,7 +451,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {topMarginItems.length === 0 ? (
               <div className="py-8 text-center text-sm text-slate-500">
-                No sales recorded in this period yet.
+                No sales recorded in this period yet. Profit analysis updates automatically after your first bill.
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
@@ -509,7 +522,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Manage Products (Per KG / Per Item)
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Add new items, update cost/selling prices, or remove any existing product
+                  Add items or edit cost & selling rates. Removal is safely tucked inside Edit.
                 </p>
               </div>
               <button
@@ -524,7 +537,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {products.length === 0 ? (
               <div className="py-8 text-center text-sm text-slate-500">
-                No products in catalog. Click "Add Product" to create one.
+                No products in catalog yet. Tap "Add Product" to create your first item.
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
@@ -532,12 +545,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   const isLoose = p.type === 'loose';
                   const unitProfit = p.price - p.costPrice;
                   const marginPct = p.price > 0 ? (unitProfit / p.price) * 100 : 0;
-                  const isConfirming = confirmDeleteId === p.id;
 
                   return (
                     <div
                       key={p.id}
-                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      className="py-3.5 flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-sm text-slate-900 truncate">
@@ -553,48 +565,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {!isConfirming ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => openProductModal(p)}
-                              className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                              <span>Edit</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(p.id)}
-                              className="min-h-[40px] px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Delete</span>
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onDeleteProduct(p.id);
-                                setConfirmDeleteId(null);
-                              }}
-                              className="min-h-[40px] px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl"
-                            >
-                              Confirm Delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl"
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        )}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openProductModal(p)}
+                        className="min-h-[40px] px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shrink-0"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit</span>
+                      </button>
                     </div>
                   );
                 })}
@@ -678,58 +656,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </form>
           </div>
 
-          {/* System Backup & Reset Controls */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <h3 className="text-base font-bold text-slate-900">Store Data & Backup</h3>
-            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              {offline ? 'Offline Mode' : 'Online'} <span aria-hidden="true">·</span> Pending Sync:{' '}
-              {pendingSync}
-            </p>
-            <div className="flex flex-wrap gap-2.5 mt-4">
-              <button
-                type="button"
-                onClick={onSyncNow}
-                disabled={isSyncing}
-                className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
-              >
-                <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>{isSyncing ? 'Syncing...' : 'Sync Backup'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onDownloadBackup}
-                className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                <span>Download JSON</span>
-              </button>
-              {!confirmReset ? (
+          {/* System Backup & Hidden Danger Zone */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Store Data & Backup</h3>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {offline ? 'Offline Mode' : 'Online'} <span aria-hidden="true">·</span> Pending Sync:{' '}
+                {pendingSync}
+              </p>
+              <div className="flex flex-wrap gap-2.5 mt-4">
                 <button
                   type="button"
-                  onClick={() => setConfirmReset(true)}
-                  className="min-h-[44px] px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-600 text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
+                  onClick={onSyncNow}
+                  disabled={isSyncing}
+                  className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
                 >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Reset Demo Data</span>
+                  <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isSyncing ? 'Syncing...' : 'Sync Backup'}</span>
                 </button>
-              ) : (
-                <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onDownloadBackup}
+                  className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download JSON</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowStoreDanger((prev) => !prev)}
+                className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+              >
+                <span>Advanced / Erase Store Data</span>
+                {showStoreDanger ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </button>
+
+              {showStoreDanger && (
+                <div className="mt-2 p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-rose-900">
+                    Permanently erase all products, customers, Khata records, and bills from this device.
+                  </p>
                   <button
                     type="button"
-                    onClick={() => {
-                      onResetDemo();
-                      setConfirmReset(false);
-                    }}
-                    className="min-h-[44px] px-4 py-2 bg-rose-600 text-white text-sm font-bold rounded-xl"
+                    onClick={() => setPendingClearStore(true)}
+                    className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
                   >
-                    Confirm Reset
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReset(false)}
-                    className="min-h-[44px] px-4 py-2 bg-slate-100 text-slate-700 text-sm font-semibold rounded-xl"
-                  >
-                    Cancel
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Erase All Data...</span>
                   </button>
                 </div>
               )}
@@ -892,9 +873,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 {modalProduct === 'new' ? 'Save New Product' : 'Save Changes'}
               </button>
+
+              {modalProduct !== 'new' && (
+                <div className="pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowModalDelete((prev) => !prev)}
+                    className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+                  >
+                    <span>Advanced / Remove Product</span>
+                    {showModalDelete ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  {showModalDelete && (
+                    <div className="mt-2 p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
+                      <p className="text-[11px] text-rose-800 mb-2">
+                        Removing a product takes it out of your active POS billing and catalog.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeleteProduct(modalProduct)}
+                        className="w-full min-h-[40px] bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-lg flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove Product...</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </form>
           </div>
         </div>
+      )}
+
+      {pendingDeleteProduct && (
+        <DeleteWarningModal
+          title={`Delete "${pendingDeleteProduct.name}"?`}
+          warningMessage={`You are about to permanently remove "${pendingDeleteProduct.name}" from your store catalog and POS billing. Past sales history will remain intact.`}
+          confirmLabel="Delete Product"
+          onCancel={() => setPendingDeleteProduct(null)}
+          onConfirm={() => {
+            onDeleteProduct(pendingDeleteProduct.id);
+            setPendingDeleteProduct(null);
+            setModalProduct(null);
+          }}
+        />
+      )}
+
+      {pendingClearStore && (
+        <DeleteWarningModal
+          title="Erase All Store Data?"
+          warningMessage={`Warning: This will permanently delete all ${products.length} products, all customers & Khata balances, and all ${bills.length} saved bills from this device. Download a JSON backup first if you want to keep a copy.`}
+          confirmLabel="Erase Everything"
+          onCancel={() => setPendingClearStore(false)}
+          onConfirm={() => {
+            onClearAllData();
+            setPendingClearStore(false);
+            setShowStoreDanger(false);
+          }}
+        />
       )}
     </div>
   );

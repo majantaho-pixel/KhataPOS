@@ -24,7 +24,8 @@ import {
 } from './types';
 import {
   STORAGE_KEY,
-  createDefaultData,
+  LEGACY_STORAGE_KEY,
+  createEmptyStoreState,
   normalizeKiranaState,
   formatWeight,
 } from './data/defaultData';
@@ -44,13 +45,22 @@ function loadInitialState(): KiranaAppState {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.products) && Array.isArray(parsed.customers)) {
-        return normalizeKiranaState(parsed);
+        return normalizeKiranaState(parsed, false);
+      }
+    }
+    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (legacyRaw) {
+      const legacyParsed = JSON.parse(legacyRaw);
+      if (legacyParsed && Array.isArray(legacyParsed.products)) {
+        const migrated = normalizeKiranaState(legacyParsed, true);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+        return migrated;
       }
     }
   } catch {
-    // ignore storage read errors and fall back to default seed
+    // ignore storage read errors and fall back to clean store
   }
-  return createDefaultData();
+  return createEmptyStoreState();
 }
 
 export default function App() {
@@ -427,6 +437,48 @@ export default function App() {
     showToast(`Rs. ${amount.toLocaleString()} deducted from Khata`);
   };
 
+  const handleDeleteCustomer = (customerId: string) => {
+    const nextCustomers = state.customers.filter((c) => c.id !== customerId);
+    if (selectedCustomerId === customerId) {
+      setSelectedCustomerId(nextCustomers[0]?.id || '');
+    }
+    persistState({ ...state, customers: nextCustomers }, true);
+    showToast('Customer deleted');
+  };
+
+  const handleClearCustomerKhata = (customerId: string) => {
+    const nextCustomers = state.customers.map((c) =>
+      c.id === customerId
+        ? {
+            ...c,
+            balance: 0,
+            ledger: [],
+          }
+        : c
+    );
+    persistState({ ...state, customers: nextCustomers }, true);
+    showToast('Customer Khata cleared');
+  };
+
+  const handleDeleteLedgerEntry = (customerId: string, entryId: string) => {
+    const nextCustomers = state.customers.map((c) => {
+      if (c.id !== customerId) return c;
+      const target = c.ledger.find((e) => e.id === entryId);
+      if (!target) return c;
+      const nextBalance =
+        target.type === 'bill'
+          ? Math.max(0, c.balance - target.amount)
+          : c.balance + target.amount;
+      return {
+        ...c,
+        balance: nextBalance,
+        ledger: c.ledger.filter((e) => e.id !== entryId),
+      };
+    });
+    persistState({ ...state, customers: nextCustomers }, true);
+    showToast('Khata entry deleted');
+  };
+
   const handleSaveProduct = (productData: Omit<Product, 'id'>, existingId?: string) => {
     let nextProducts: Product[];
     if (existingId) {
@@ -471,14 +523,15 @@ export default function App() {
     showToast('Backup JSON downloaded');
   };
 
-  const handleResetDemo = () => {
+  const handleClearAllData = () => {
     localStorage.removeItem(STORAGE_KEY);
-    const fresh = createDefaultData();
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    const fresh = createEmptyStoreState();
     setState(fresh);
     setCart([]);
-    setSelectedCustomerId(fresh.customers[0]?.id || '');
+    setSelectedCustomerId('');
     localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-    showToast('Demo data restored');
+    showToast('All store data erased');
   };
 
   /* ---------------- FILTERED POS PRODUCTS ---------------- */
@@ -636,7 +689,25 @@ export default function App() {
                 </div>
               </div>
 
-              {filteredProducts.length === 0 ? (
+              {state.products.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-2xl p-8 sm:p-10 text-center">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-3">
+                    <Package className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-base font-bold text-slate-900">Your Store is Ready</h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-xs mx-auto">
+                    Add your own products in Stock (Per KG or Per Item) to start billing customers immediately.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('stock')}
+                    className="mt-4 min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl inline-flex items-center gap-2 transition-colors"
+                  >
+                    <span>Add Products in Stock</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : filteredProducts.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
                   No items found matching "{posSearch}".
                 </div>
@@ -718,6 +789,9 @@ export default function App() {
             customers={state.customers}
             onOpenNewCustomer={() => setNewCustomerContext('khata')}
             onReceivePayment={handleReceivePayment}
+            onDeleteCustomer={handleDeleteCustomer}
+            onClearKhata={handleClearCustomerKhata}
+            onDeleteLedgerEntry={handleDeleteLedgerEntry}
             onNotify={showToast}
           />
         )}
@@ -741,7 +815,6 @@ export default function App() {
             isSyncing={isSyncing}
             onSyncNow={runCloudSync}
             onDownloadBackup={handleDownloadBackup}
-            onResetDemo={handleResetDemo}
             onOpenReceipt={(bill) => setActiveReceipt(bill)}
             onOpenSettings={() => setActiveTab('settings')}
           />
@@ -761,7 +834,7 @@ export default function App() {
             onDeleteProduct={handleDeleteProduct}
             onSyncNow={runCloudSync}
             onDownloadBackup={handleDownloadBackup}
-            onResetDemo={handleResetDemo}
+            onClearAllData={handleClearAllData}
             onNotify={showToast}
           />
         )}

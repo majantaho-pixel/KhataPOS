@@ -8,25 +8,43 @@ import {
   Eye,
   Plus,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  Trash2,
+  RotateCcw,
+  Users,
 } from 'lucide-react';
-import { Customer } from '../types';
+import { Customer, LedgerEntry } from '../types';
 import { formatDate, formatWaPhone } from '../data/defaultData';
+import { DeleteWarningModal } from './DeleteWarningModal';
 
 interface KhataViewProps {
   shopName: string;
   customers: Customer[];
   onOpenNewCustomer: () => void;
   onReceivePayment: (customerId: string, amount: number, note: string) => void;
+  onDeleteCustomer: (customerId: string) => void;
+  onClearKhata: (customerId: string) => void;
+  onDeleteLedgerEntry: (customerId: string, entryId: string) => void;
   onNotify: (msg: string) => void;
 }
 
 type DetailSubview = 'ledger' | 'payment' | 'portal';
+
+type PendingWarningAction =
+  | { type: 'delete-customer'; customer: Customer }
+  | { type: 'clear-khata'; customer: Customer }
+  | { type: 'delete-entry'; customer: Customer; entry: LedgerEntry }
+  | null;
 
 export const KhataView: React.FC<KhataViewProps> = ({
   shopName,
   customers,
   onOpenNewCustomer,
   onReceivePayment,
+  onDeleteCustomer,
+  onClearKhata,
+  onDeleteLedgerEntry,
   onNotify,
 }) => {
   const displayShop = shopName.trim() || 'KhataPOS';
@@ -35,6 +53,9 @@ export const KhataView: React.FC<KhataViewProps> = ({
   const [subview, setSubview] = useState<DetailSubview>('ledger');
   const [payAmt, setPayAmt] = useState('');
   const [payNote, setPayNote] = useState('Cash received');
+  const [showManageOptions, setShowManageOptions] = useState(false);
+  const [enableEntryDelete, setEnableEntryDelete] = useState(false);
+  const [pendingWarning, setPendingWarning] = useState<PendingWarningAction>(null);
 
   const totalUdhar = customers.reduce((sum, c) => sum + c.balance, 0);
   const filtered = customers.filter(
@@ -50,6 +71,8 @@ export const KhataView: React.FC<KhataViewProps> = ({
     setSubview('ledger');
     setPayAmt(c.balance > 0 ? String(c.balance) : '');
     setPayNote('Cash received');
+    setShowManageOptions(false);
+    setEnableEntryDelete(false);
   };
 
   const handleSavePayment = (e: React.FormEvent) => {
@@ -94,54 +117,76 @@ export const KhataView: React.FC<KhataViewProps> = ({
         </button>
       </div>
 
-      <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search customer name or phone..."
-          className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
-        />
-      </div>
-
-      {filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-          No customers matched "{search}".
+      {customers.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-3">
+            <Users className="w-6 h-6" />
+          </div>
+          <h3 className="text-base font-bold text-slate-900">No Customers Added Yet</h3>
+          <p className="text-xs text-slate-500 mt-1 max-w-xs mx-auto">
+            Add your regular customers to track Udhar bills, cash payments, and WhatsApp Khata reminders.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenNewCustomer}
+            className="mt-4 min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl inline-flex items-center gap-2 transition-colors"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>Add First Customer</span>
+          </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {filtered.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => openDetail(c)}
-              className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
-            >
-              <div className="min-w-0">
-                <div className="font-bold text-slate-900 truncate">{c.name}</div>
-                <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  {c.phone} <span aria-hidden="true">·</span> {c.ledger.length} entries
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <div className="text-right">
-                  <div
-                    className={`text-base font-extrabold tabular-nums ${
-                      c.balance > 0 ? 'text-rose-600' : 'text-emerald-700'
-                    }`}
-                  >
-                    Rs. {c.balance.toLocaleString()}
+        <>
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search customer name or phone..."
+              className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            />
+          </div>
+
+          {filtered.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
+              No customers matched "{search}".
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {filtered.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => openDetail(c)}
+                  className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 truncate">{c.name}</div>
+                    <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      {c.phone} <span aria-hidden="true">·</span> {c.ledger.length} entries
+                    </div>
                   </div>
-                  <div className="text-[11px] font-medium text-slate-500">
-                    {c.balance > 0 ? 'Due' : 'Settled'}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-right">
+                      <div
+                        className={`text-base font-extrabold tabular-nums ${
+                          c.balance > 0 ? 'text-rose-600' : 'text-emerald-700'
+                        }`}
+                      >
+                        Rs. {c.balance.toLocaleString()}
+                      </div>
+                      <div className="text-[11px] font-medium text-slate-500">
+                        {c.balance > 0 ? 'Due' : 'Settled'}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
                   </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
-              </div>
-            </button>
-          ))}
-        </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
       {activeCustomer && (
@@ -240,13 +285,31 @@ export const KhataView: React.FC<KhataViewProps> = ({
                           >
                             {entry.type === 'bill' ? 'Ration Taken (Udhar)' : 'Payment Received'}
                           </span>
-                          <span
-                            className={`text-sm font-extrabold tabular-nums ${
-                              entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
-                            }`}
-                          >
-                            {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-sm font-extrabold tabular-nums ${
+                                entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
+                              }`}
+                            >
+                              {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
+                            </span>
+                            {enableEntryDelete && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingWarning({
+                                    type: 'delete-entry',
+                                    customer: activeCustomer,
+                                    entry,
+                                  })
+                                }
+                                aria-label="Remove entry"
+                                className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-rose-600 bg-rose-50 hover:bg-rose-100 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
                           {formatDate(entry.date)}
@@ -271,6 +334,79 @@ export const KhataView: React.FC<KhataViewProps> = ({
                     ))}
                   </div>
                 )}
+
+                {/* Hidden/Collapsed Manage & Delete Options (never exposed upfront) */}
+                <div className="mt-5 pt-3 border-t border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowManageOptions((prev) => {
+                        const next = !prev;
+                        if (!next) setEnableEntryDelete(false);
+                        return next;
+                      });
+                    }}
+                    className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-between rounded-xl hover:bg-slate-50 transition-colors"
+                  >
+                    <span>Advanced / Delete Options</span>
+                    {showManageOptions ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  {showManageOptions && (
+                    <div className="mt-2.5 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                      {activeCustomer.ledger.length > 0 && (
+                        <label className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                          <span>Allow deleting individual Khata entries</span>
+                          <input
+                            type="checkbox"
+                            checked={enableEntryDelete}
+                            onChange={(e) => setEnableEntryDelete(e.target.checked)}
+                            className="w-4 h-4 accent-rose-600 rounded"
+                          />
+                        </label>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        {(activeCustomer.ledger.length > 0 || activeCustomer.balance > 0) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingWarning({
+                                type: 'clear-khata',
+                                customer: activeCustomer,
+                              })
+                            }
+                            className="min-h-[42px] px-3 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Clear Khata (Rs. 0)...</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingWarning({
+                              type: 'delete-customer',
+                              customer: activeCustomer,
+                            })
+                          }
+                          className={`min-h-[42px] px-3 py-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors ${
+                            activeCustomer.ledger.length === 0 && activeCustomer.balance === 0
+                              ? 'sm:col-span-2'
+                              : ''
+                          }`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete Customer...</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </>
             )}
 
@@ -408,6 +544,56 @@ export const KhataView: React.FC<KhataViewProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {pendingWarning?.type === 'delete-customer' && (
+        <DeleteWarningModal
+          title={`Delete Customer "${pendingWarning.customer.name}"?`}
+          warningMessage={
+            pendingWarning.customer.balance > 0
+              ? `Warning: "${pendingWarning.customer.name}" still has an unpaid Khata balance of Rs. ${pendingWarning.customer.balance.toLocaleString()}! Deleting this customer will permanently erase their account and all ${pendingWarning.customer.ledger.length} Khata records.`
+              : `This will permanently delete "${pendingWarning.customer.name}" and all ${pendingWarning.customer.ledger.length} Khata entries from your store.`
+          }
+          confirmLabel="Delete Customer"
+          onCancel={() => setPendingWarning(null)}
+          onConfirm={() => {
+            onDeleteCustomer(pendingWarning.customer.id);
+            setPendingWarning(null);
+            setActiveCustomerId(null);
+          }}
+        />
+      )}
+
+      {pendingWarning?.type === 'clear-khata' && (
+        <DeleteWarningModal
+          title={`Clear Khata for "${pendingWarning.customer.name}"?`}
+          warningMessage={`Warning: This will erase all ${pendingWarning.customer.ledger.length} ration & payment entries and reset "${pendingWarning.customer.name}"'s due balance (currently Rs. ${pendingWarning.customer.balance.toLocaleString()}) to Rs. 0. The customer profile will remain.`}
+          confirmLabel="Clear Khata"
+          onCancel={() => setPendingWarning(null)}
+          onConfirm={() => {
+            onClearKhata(pendingWarning.customer.id);
+            setPendingWarning(null);
+            setShowManageOptions(false);
+            setEnableEntryDelete(false);
+          }}
+        />
+      )}
+
+      {pendingWarning?.type === 'delete-entry' && (
+        <DeleteWarningModal
+          title="Delete Khata Entry?"
+          warningMessage={`You are removing a ${
+            pendingWarning.entry.type === 'bill' ? 'Ration (Udhar)' : 'Payment Received'
+          } entry of Rs. ${pendingWarning.entry.amount.toLocaleString()} dated ${formatDate(
+            pendingWarning.entry.date
+          )}. ${pendingWarning.customer.name}'s Khata balance will be recalculated automatically.`}
+          confirmLabel="Delete Entry"
+          onCancel={() => setPendingWarning(null)}
+          onConfirm={() => {
+            onDeleteLedgerEntry(pendingWarning.customer.id, pendingWarning.entry.id);
+            setPendingWarning(null);
+          }}
+        />
       )}
     </div>
   );

@@ -161,18 +161,24 @@ export const CartPanel: React.FC<CartPanelProps> = ({
               New Customer
             </button>
           </div>
-          <select
-            id="khata-customer-select"
-            value={selectedCustomerId}
-            onChange={(e) => onCustomerChange(e.target.value)}
-            className="w-full min-h-[44px] px-3 py-2 text-sm font-medium bg-white border border-rose-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500"
-          >
-            {customers.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} (Bal: Rs. {c.balance.toLocaleString()})
-              </option>
-            ))}
-          </select>
+          {customers.length === 0 ? (
+            <p className="text-xs text-rose-700 py-2">
+              No customers yet — tap New Customer above to add one.
+            </p>
+          ) : (
+            <select
+              id="khata-customer-select"
+              value={selectedCustomerId}
+              onChange={(e) => onCustomerChange(e.target.value)}
+              className="w-full min-h-[44px] px-3 py-2 text-sm font-medium bg-white border border-rose-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500"
+            >
+              {customers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} (Bal: Rs. {c.balance.toLocaleString()})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       )}
 

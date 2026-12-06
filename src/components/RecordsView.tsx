@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { RefreshCw, Download, RotateCcw, Receipt } from 'lucide-react';
+import React from 'react';
+import { RefreshCw, Download, Receipt } from 'lucide-react';
 import { Bill, Customer } from '../types';
 import { formatDate } from '../data/defaultData';
 
@@ -12,7 +12,6 @@ interface RecordsViewProps {
   isSyncing: boolean;
   onSyncNow: () => void;
   onDownloadBackup: () => void;
-  onResetDemo: () => void;
   onOpenReceipt: (bill: Bill) => void;
   onOpenSettings: () => void;
 }
@@ -26,12 +25,9 @@ export const RecordsView: React.FC<RecordsViewProps> = ({
   isSyncing,
   onSyncNow,
   onDownloadBackup,
-  onResetDemo,
   onOpenReceipt,
   onOpenSettings,
 }) => {
-  const [confirmReset, setConfirmReset] = useState(false);
-
   const totalSale = bills.reduce((sum, b) => sum + b.total, 0);
   const cashSale = bills
     .filter((b) => b.paymentMode !== 'Udhar')
@@ -75,7 +71,8 @@ export const RecordsView: React.FC<RecordsViewProps> = ({
           <div>
             <h3 className="text-base font-bold text-slate-900">Offline & Cloud Backup</h3>
             <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-              Status: <span className={offline ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+              Status:{' '}
+              <span className={offline ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-semibold'}>
                 {offline ? 'Offline (Local Storage)' : 'Online'}
               </span>{' '}
               <span aria-hidden="true">·</span> Pending Sync: <strong>{pendingSync}</strong>{' '}
@@ -115,41 +112,11 @@ export const RecordsView: React.FC<RecordsViewProps> = ({
       <div>
         <div className="flex items-center justify-between gap-3 mb-3">
           <h3 className="text-base font-bold text-slate-900">Recent Bills ({bills.length})</h3>
-          {!confirmReset ? (
-            <button
-              type="button"
-              onClick={() => setConfirmReset(true)}
-              className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-lg inline-flex items-center gap-1.5 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset Demo</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  onResetDemo();
-                  setConfirmReset(false);
-                }}
-                className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
-              >
-                Confirm Reset
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmReset(false)}
-                className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
-              >
-                Cancel
-              </button>
-            </div>
-          )}
         </div>
 
         {bills.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-            No bills recorded yet.
+            No bills recorded yet. Complete a sale in Billing to see receipts here.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
