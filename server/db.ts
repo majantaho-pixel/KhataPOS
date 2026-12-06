@@ -2,11 +2,12 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Customer, LedgerEntry, SharingPreference } from '../src/types.ts';
+import type { Bill, Customer, LedgerEntry, Product, SharingPreference } from '../src/types.ts';
 import { computeLedgerAccounting } from '../src/utils/ledgerAccounting.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DB_PATH = path.join(DATA_DIR, 'khatapos.db');
+const DEFAULT_TOKEN_TTL_DAYS = 90;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -46,12 +47,38 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     revoked_at TEXT,
+    expires_at TEXT,
     FOREIGN KEY (store_id, customer_id) REFERENCES customers(store_id, customer_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS deleted_customers (
+    store_id TEXT NOT NULL,
+    customer_id TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (store_id, customer_id),
+    FOREIGN KEY (store_id) REFERENCES stores(store_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS sync_operations (
+    store_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (store_id, idempotency_key),
+    FOREIGN KEY (store_id) REFERENCES stores(store_id) ON DELETE CASCADE
   );
 
   CREATE INDEX IF NOT EXISTS idx_tokens_store_cust_status
     ON customer_share_tokens(store_id, customer_id, status);
 `);
+
+// Schema migration for pre-existing databases lacking expires_at
+const tokenCols = db
+  .prepare('PRAGMA table_info(customer_share_tokens)')
+  .all() as { name: string }[];
+if (!tokenCols.some((c) => c.name === 'expires_at')) {
+  db.exec('ALTER TABLE customer_share_tokens ADD COLUMN expires_at TEXT');
+}
 
 export function hashSecret(secret: string): string {
   return crypto.createHash('sha256').update(secret, 'utf8').digest('hex');
@@ -76,9 +103,10 @@ export interface SyncStorePayload {
   shopName?: string;
   sharingPreference?: SharingPreference;
   customShareTemplate?: string;
-  products?: unknown[];
-  bills?: unknown[];
+  products?: Product[];
+  bills?: Bill[];
   customers: Customer[];
+  idempotencyKey?: string;
 }
 
 export interface SyncStoreResult {
@@ -86,12 +114,61 @@ export interface SyncStoreResult {
   syncSecret?: string;
   lastSync: string;
   activeTokens: Record<string, string>;
+  deduplicated?: boolean;
+}
+
+function deduplicateLedgerEntries(entries: LedgerEntry[]): LedgerEntry[] {
+  const map = new Map<string, LedgerEntry>();
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue;
+    const id = String(e.id || '').trim();
+    if (!id) continue;
+    if (!map.has(id)) {
+      const rawAmt = Number(e.amount);
+      map.set(id, {
+        ...e,
+        id,
+        amount: Number.isFinite(rawAmt) ? Math.max(0, Math.round(rawAmt)) : 0,
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const ta = Date.parse(a.date) || 0;
+    const tb = Date.parse(b.date) || 0;
+    return tb - ta;
+  });
+}
+
+function mergeLedgerEntries(serverLedger: LedgerEntry[], clientLedger: LedgerEntry[]): LedgerEntry[] {
+  // Union transactions by unique entry ID so concurrent multi-device offline edits never silently overwrite records
+  return deduplicateLedgerEntries([...clientLedger, ...serverLedger]);
+}
+
+function mergeBills(serverBills: Bill[], clientBills: Bill[]): Bill[] {
+  const map = new Map<string, Bill>();
+  for (const b of serverBills) {
+    if (b && typeof b === 'object' && typeof b.id === 'string' && b.id.trim()) {
+      map.set(b.id, b);
+    }
+  }
+  for (const b of clientBills) {
+    if (b && typeof b === 'object' && typeof b.id === 'string' && b.id.trim()) {
+      map.set(b.id, b);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const ta = Date.parse(a.date) || 0;
+    const tb = Date.parse(b.date) || 0;
+    return tb - ta;
+  });
 }
 
 export function createNewStoreAndSync(payload: SyncStorePayload): SyncStoreResult {
   const storeId = `st_${crypto.randomBytes(12).toString('hex')}`;
   const syncSecret = crypto.randomBytes(32).toString('hex');
   const now = new Date().toISOString();
+  const safeProducts = Array.isArray(payload.products) ? payload.products : [];
+  const safeBills = mergeBills([], Array.isArray(payload.bills) ? payload.bills : []);
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -105,21 +182,30 @@ export function createNewStoreAndSync(payload: SyncStorePayload): SyncStoreResul
       payload.sharingPreference === 'sms' ? 'sms' : 'whatsapp',
       String(payload.customShareTemplate || ''),
       JSON.stringify({
-        products: Array.isArray(payload.products) ? payload.products : [],
-        bills: Array.isArray(payload.bills) ? payload.bills : [],
+        products: safeProducts,
+        bills: safeBills,
       }),
       now
     );
 
-    upsertCustomersForStore(storeId, payload.customers, now);
-    db.exec('COMMIT');
+    upsertCustomersForStore(storeId, payload.customers, now, false);
 
-    return {
+    const result: SyncStoreResult = {
       storeId,
       syncSecret,
       lastSync: now,
       activeTokens: getActiveTokensMap(storeId),
     };
+
+    if (payload.idempotencyKey) {
+      db.prepare(
+        `INSERT OR IGNORE INTO sync_operations (store_id, idempotency_key, response_json, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(storeId, payload.idempotencyKey, JSON.stringify({ storeId, lastSync: now }), now);
+    }
+
+    db.exec('COMMIT');
+    return result;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -128,8 +214,45 @@ export function createNewStoreAndSync(payload: SyncStorePayload): SyncStoreResul
 
 export function syncExistingStore(storeId: string, payload: SyncStorePayload): SyncStoreResult {
   const now = new Date().toISOString();
+  const idemKey = String(payload.idempotencyKey || '').trim();
+
+  if (idemKey) {
+    const prior = db
+      .prepare(
+        `SELECT response_json, created_at FROM sync_operations
+         WHERE store_id = ? AND idempotency_key = ? LIMIT 1`
+      )
+      .get(storeId, idemKey) as { response_json: string; created_at: string } | undefined;
+    if (prior) {
+      return {
+        storeId,
+        lastSync: prior.created_at,
+        activeTokens: getActiveTokensMap(storeId),
+        deduplicated: true,
+      };
+    }
+  }
+
   db.exec('BEGIN IMMEDIATE');
   try {
+    const existingStore = db
+      .prepare('SELECT state_json FROM stores WHERE store_id = ?')
+      .get(storeId) as { state_json: string } | undefined;
+
+    let serverBills: Bill[] = [];
+    if (existingStore?.state_json) {
+      try {
+        const parsedState = JSON.parse(existingStore.state_json);
+        if (Array.isArray(parsedState?.bills)) serverBills = parsedState.bills;
+      } catch {
+        serverBills = [];
+      }
+    }
+
+    const incomingProducts = Array.isArray(payload.products) ? payload.products : [];
+    const incomingBills = Array.isArray(payload.bills) ? payload.bills : [];
+    const mergedBills = mergeBills(serverBills, incomingBills);
+
     db.prepare(
       `UPDATE stores
        SET shop_name = ?, sharing_preference = ?, custom_share_template = ?, state_json = ?, updated_at = ?
@@ -139,14 +262,22 @@ export function syncExistingStore(storeId: string, payload: SyncStorePayload): S
       payload.sharingPreference === 'sms' ? 'sms' : 'whatsapp',
       String(payload.customShareTemplate || ''),
       JSON.stringify({
-        products: Array.isArray(payload.products) ? payload.products : [],
-        bills: Array.isArray(payload.bills) ? payload.bills : [],
+        products: incomingProducts,
+        bills: mergedBills,
       }),
       now,
       storeId
     );
 
-    upsertCustomersForStore(storeId, payload.customers, now);
+    upsertCustomersForStore(storeId, payload.customers, now, true);
+
+    if (idemKey) {
+      db.prepare(
+        `INSERT OR REPLACE INTO sync_operations (store_id, idempotency_key, response_json, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(storeId, idemKey, JSON.stringify({ storeId, lastSync: now }), now);
+    }
+
     db.exec('COMMIT');
 
     return {
@@ -160,9 +291,34 @@ export function syncExistingStore(storeId: string, payload: SyncStorePayload): S
   }
 }
 
-function upsertCustomersForStore(storeId: string, customers: Customer[], now: string): void {
+function upsertCustomersForStore(
+  storeId: string,
+  customers: Customer[],
+  now: string,
+  mergeExisting: boolean
+): void {
   const safeCustomers = Array.isArray(customers) ? customers : [];
-  const incomingIds = new Set<string>();
+  const deletedRows = db
+    .prepare('SELECT customer_id FROM deleted_customers WHERE store_id = ?')
+    .all(storeId) as { customer_id: string }[];
+  const deletedSet = new Set(deletedRows.map((r) => r.customer_id));
+
+  const existingLedgerByCust = new Map<string, LedgerEntry[]>();
+  if (mergeExisting) {
+    const existingRows = db
+      .prepare('SELECT customer_id, ledger_json FROM customers WHERE store_id = ?')
+      .all(storeId) as { customer_id: string; ledger_json: string }[];
+    for (const row of existingRows) {
+      try {
+        const parsed = JSON.parse(row.ledger_json);
+        if (Array.isArray(parsed)) {
+          existingLedgerByCust.set(row.customer_id, parsed);
+        }
+      } catch {
+        // ignore invalid stored json
+      }
+    }
+  }
 
   const upsertStmt = db.prepare(
     `INSERT INTO customers (store_id, customer_id, name, phone, portal_code, ledger_json, net_balance, updated_at)
@@ -178,41 +334,38 @@ function upsertCustomersForStore(storeId: string, customers: Customer[], now: st
 
   for (const c of safeCustomers) {
     if (!c || typeof c.id !== 'string' || !c.id.trim()) continue;
-    incomingIds.add(c.id);
-    const ledger = Array.isArray(c.ledger) ? c.ledger : [];
-    const acc = computeLedgerAccounting(ledger);
+    // Skip tombstoned explicitly-deleted customers unless newly created later
+    if (deletedSet.has(c.id)) continue;
+
+    const incomingLedger = Array.isArray(c.ledger) ? c.ledger : [];
+    const priorLedger = existingLedgerByCust.get(c.id) || [];
+    const mergedLedger = mergeExisting
+      ? mergeLedgerEntries(priorLedger, incomingLedger)
+      : deduplicateLedgerEntries(incomingLedger);
+
+    const acc = computeLedgerAccounting(mergedLedger);
     upsertStmt.run(
       storeId,
       c.id,
       String(c.name || ''),
       String(c.phone || ''),
       String(c.portalCode || ''),
-      JSON.stringify(ledger),
+      JSON.stringify(mergedLedger),
       acc.netBalance,
       now
     );
   }
-
-  // Delete any customers removed by the owner (cascades to customer_share_tokens)
-  const existingRows = db
-    .prepare('SELECT customer_id FROM customers WHERE store_id = ?')
-    .all(storeId) as { customer_id: string }[];
-  const deleteStmt = db.prepare('DELETE FROM customers WHERE store_id = ? AND customer_id = ?');
-  for (const row of existingRows) {
-    if (!incomingIds.has(row.customer_id)) {
-      deleteStmt.run(storeId, row.customer_id);
-    }
-  }
 }
 
 export function getActiveTokensMap(storeId: string): Record<string, string> {
+  const now = new Date().toISOString();
   const rows = db
     .prepare(
       `SELECT customer_id, token FROM customer_share_tokens
-       WHERE store_id = ? AND status = 'active'
+       WHERE store_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)
        ORDER BY created_at DESC`
     )
-    .all(storeId) as { customer_id: string; token: string }[];
+    .all(storeId, now) as { customer_id: string; token: string }[];
 
   const map: Record<string, string> = {};
   for (const row of rows) {
@@ -226,30 +379,41 @@ export function getActiveTokensMap(storeId: string): Record<string, string> {
 export function getOrCreateCustomerShareToken(
   storeId: string,
   customerId: string,
-  regenerate = false
-): { token: string; createdAt: string } | null {
+  regenerate = false,
+  ttlDays = DEFAULT_TOKEN_TTL_DAYS
+): { token: string; createdAt: string; expiresAt: string } | null {
   const customer = db
     .prepare('SELECT customer_id FROM customers WHERE store_id = ? AND customer_id = ?')
     .get(storeId, customerId) as { customer_id: string } | undefined;
   if (!customer) return null;
+
+  const now = new Date().toISOString();
+  const clampedDays = Math.min(365, Math.max(1, Math.round(ttlDays || DEFAULT_TOKEN_TTL_DAYS)));
+  const expiresAt = new Date(Date.now() + clampedDays * 24 * 60 * 60 * 1000).toISOString();
 
   db.exec('BEGIN IMMEDIATE');
   try {
     if (!regenerate) {
       const existing = db
         .prepare(
-          `SELECT token, created_at FROM customer_share_tokens
+          `SELECT token, created_at, expires_at FROM customer_share_tokens
            WHERE store_id = ? AND customer_id = ? AND status = 'active'
+             AND (expires_at IS NULL OR expires_at > ?)
            ORDER BY created_at DESC LIMIT 1`
         )
-        .get(storeId, customerId) as { token: string; created_at: string } | undefined;
+        .get(storeId, customerId, now) as
+        | { token: string; created_at: string; expires_at: string | null }
+        | undefined;
       if (existing) {
         db.exec('COMMIT');
-        return { token: existing.token, createdAt: existing.created_at };
+        return {
+          token: existing.token,
+          createdAt: existing.created_at,
+          expiresAt: existing.expires_at || expiresAt,
+        };
       }
     }
 
-    const now = new Date().toISOString();
     db.prepare(
       `UPDATE customer_share_tokens
        SET status = 'revoked', revoked_at = ?
@@ -258,12 +422,12 @@ export function getOrCreateCustomerShareToken(
 
     const token = crypto.randomBytes(24).toString('base64url');
     db.prepare(
-      `INSERT INTO customer_share_tokens (token, store_id, customer_id, status, created_at)
-       VALUES (?, ?, ?, 'active', ?)`
-    ).run(token, storeId, customerId, now);
+      `INSERT INTO customer_share_tokens (token, store_id, customer_id, status, created_at, expires_at)
+       VALUES (?, ?, ?, 'active', ?, ?)`
+    ).run(token, storeId, customerId, now, expiresAt);
 
     db.exec('COMMIT');
-    return { token, createdAt: now };
+    return { token, createdAt: now, expiresAt };
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -302,11 +466,18 @@ export function clearCustomerKhataTx(storeId: string, customerId: string): boole
 }
 
 export function deleteCustomerTx(storeId: string, customerId: string): boolean {
+  const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
   try {
     const res = db
       .prepare('DELETE FROM customers WHERE store_id = ? AND customer_id = ?')
       .run(storeId, customerId);
+    if (Number(res.changes || 0) > 0) {
+      db.prepare(
+        `INSERT OR REPLACE INTO deleted_customers (store_id, customer_id, deleted_at)
+         VALUES (?, ?, ?)`
+      ).run(storeId, customerId, now);
+    }
     db.exec('COMMIT');
     return Number(res.changes || 0) > 0;
   } catch (err) {
@@ -329,6 +500,7 @@ export function getPublicLedgerByToken(token: string): PublicSharedLedgerRecord 
     return null;
   }
 
+  const now = new Date().toISOString();
   const row = db
     .prepare(
       `SELECT
@@ -344,10 +516,12 @@ export function getPublicLedgerByToken(token: string): PublicSharedLedgerRecord 
          ON t.store_id = c.store_id AND t.customer_id = c.customer_id
        INNER JOIN stores s
          ON t.store_id = s.store_id
-       WHERE t.token = ? AND t.status = 'active'
+       WHERE t.token = ?
+         AND t.status = 'active'
+         AND (t.expires_at IS NULL OR t.expires_at > ?)
        LIMIT 1`
     )
-    .get(token) as
+    .get(token, now) as
     | {
         shop_name: string;
         store_updated_at: string;
@@ -364,7 +538,7 @@ export function getPublicLedgerByToken(token: string): PublicSharedLedgerRecord 
   let parsedLedger: LedgerEntry[] = [];
   try {
     const raw = JSON.parse(row.ledger_json);
-    if (Array.isArray(raw)) parsedLedger = raw;
+    if (Array.isArray(raw)) parsedLedger = deduplicateLedgerEntries(raw);
   } catch {
     parsedLedger = [];
   }

@@ -46,7 +46,7 @@ export interface Customer {
   id: string;
   name: string;
   phone: string;
-  /** Net balance = Total Payments Received - Total Goods/Services Supplied. Positive = CREDIT, Negative = DEBIT, 0 = ZERO. */
+  /** Net balance = Total Goods Supplied - Total Payments Received. Positive = DEBIT (owed by customer), Negative = CREDIT (advance), 0 = ZERO. */
   balance: number;
   portalCode: string;
   ledger: LedgerEntry[];
@@ -101,11 +101,13 @@ export interface KiranaAppState {
   cloudServerUrl?: string;
   language?: AppLanguage;
   appearanceDensity?: AppDensity;
+  showPopupCalculator?: boolean;
   security?: SecuritySettings;
   products: Product[];
   customers: Customer[];
   bills: Bill[];
   pendingSync: number;
+  pendingSyncKey?: string;
   lastSync: string;
 }
 

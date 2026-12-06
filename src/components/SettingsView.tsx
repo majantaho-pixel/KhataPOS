@@ -19,6 +19,7 @@ import {
   Trash2,
   Globe,
   Link2,
+  Calculator,
 } from 'lucide-react';
 import {
   AppDensity,
@@ -31,7 +32,8 @@ import {
   SettingsSubScreen,
   SharingPreference,
 } from '../types';
-import { formatDate } from '../data/defaultData';
+import { formatDate, validateBackupData } from '../data/defaultData';
+import { isValidCloudServerUrl } from '../utils/cloudSync';
 import { DEFAULT_SHARE_TEMPLATE } from '../utils/ledgerAccounting';
 import { PWAInstallButton } from './PWAInstallButton';
 import { DeleteWarningModal } from './DeleteWarningModal';
@@ -48,6 +50,7 @@ interface SettingsViewProps {
   cloudServerUrl: string;
   language: AppLanguage;
   appearanceDensity: AppDensity;
+  showPopupCalculator: boolean;
   security: SecuritySettings;
   products: Product[];
   customers: Customer[];
@@ -62,13 +65,14 @@ interface SettingsViewProps {
   onUpdateCloudServerUrl: (url: string) => void;
   onUpdateLanguage: (lang: AppLanguage) => void;
   onUpdateAppearanceDensity: (density: AppDensity) => void;
+  onUpdateShowPopupCalculator: (show: boolean) => void;
   onUpdateSecurity: (next: SecuritySettings) => void;
   onLockNow: () => void;
   onReplaySplash: () => void;
   onSyncNow: () => void;
   onDownloadBackup: () => void;
   onRestoreBackup: (parsed: KiranaAppState) => void;
-  onClearAllData: () => void;
+  onRequestClearAllData: () => void;
   onOpenReceipt: (bill: Bill) => void;
   onNotify: (msg: string) => void;
 }
@@ -82,6 +86,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   cloudServerUrl,
   language,
   appearanceDensity,
+  showPopupCalculator,
   security,
   products,
   customers,
@@ -96,13 +101,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateCloudServerUrl,
   onUpdateLanguage,
   onUpdateAppearanceDensity,
+  onUpdateShowPopupCalculator,
   onUpdateSecurity,
   onLockNow,
   onReplaySplash,
   onSyncNow,
   onDownloadBackup,
   onRestoreBackup,
-  onClearAllData,
+  onRequestClearAllData,
   onOpenReceipt,
   onNotify,
 }) => {
@@ -112,7 +118,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [serverUrlInput, setServerUrlInput] = useState(cloudServerUrl || '');
   const [showStoreDanger, setShowStoreDanger] = useState(false);
-  const [pendingClearStore, setPendingClearStore] = useState(false);
+  const [pendingRestoreState, setPendingRestoreState] = useState<KiranaAppState | null>(null);
   const restoreFileRef = useRef<HTMLInputElement | null>(null);
 
   const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -122,19 +128,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        !Array.isArray(parsed.products) ||
-        !Array.isArray(parsed.customers) ||
-        !Array.isArray(parsed.bills)
-      ) {
-        onNotify('Invalid backup JSON file');
+      const validation = validateBackupData(parsed);
+      if (!validation.ok) {
+        onNotify(validation.error);
         return;
       }
-      onRestoreBackup(parsed as KiranaAppState);
+      setPendingRestoreState(validation.state);
     } catch {
-      onNotify('Could not read backup file');
+      onNotify('Invalid or unreadable JSON backup file');
     }
   };
 
@@ -342,12 +343,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateCloudServerUrl(serverUrlInput.trim());
+                const trimmed = serverUrlInput.trim();
+                if (!isValidCloudServerUrl(trimmed)) {
+                  onNotify('Remote cloud servers must use HTTPS (e.g. https://your-server.com)');
+                  return;
+                }
+                onUpdateCloudServerUrl(trimmed);
               }}
               className="pt-3 border-t border-slate-100 space-y-2"
             >
               <label htmlFor="cloud-server-url" className="block text-xs font-semibold text-slate-700">
-                Live Portal &amp; Cloud Sync Server URL (Optional for Web, Needed on Mobile APK)
+                Live Portal &amp; Cloud Sync Server URL (HTTPS Required for Remote Sync)
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <div className="relative flex-1">
@@ -387,11 +393,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {showStoreDanger && (
                 <div className="mt-2 p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs text-rose-900">
-                    Permanently erase all products, customers, Khata records, and bills from this device.
+                    Permanently erase all products, customers, Khata records, and bills from this device. PIN or Biometric verification is required.
                   </p>
                   <button
                     type="button"
-                    onClick={() => setPendingClearStore(true)}
+                    onClick={() => {
+                      setShowStoreDanger(false);
+                      onRequestClearAllData();
+                    }}
                     className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -658,21 +667,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Popup Calculator Toggle */}
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 mt-0.5">
+                    <Calculator className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">Popup Calculator</div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      Show or hide the floating calculator button in the application header.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showPopupCalculator}
+                  aria-label="Popup Calculator"
+                  onClick={() => onUpdateShowPopupCalculator(!showPopupCalculator)}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-emerald-600 ${
+                    showPopupCalculator ? 'bg-emerald-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-sm transition duration-200 ${
+                      showPopupCalculator ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {pendingClearStore && (
+      {pendingRestoreState && (
         <DeleteWarningModal
-          title="Erase All Store Data?"
-          warningMessage={`Warning: This will permanently delete all ${products.length} products, all customers & Khata balances, and all ${bills.length} saved bills from this device. Download a JSON backup first if you want to keep a copy.`}
-          confirmLabel="Erase Everything"
-          onCancel={() => setPendingClearStore(false)}
+          title="Restore Store Backup?"
+          warningMessage={`Validated backup contains ${pendingRestoreState.products.length} products, ${pendingRestoreState.customers.length} customers, and ${pendingRestoreState.bills.length} bills. Restoring will replace current inventory, bills, and customer Khata entries while keeping your PIN & biometric settings.`}
+          confirmLabel="Restore Backup Now"
+          onCancel={() => setPendingRestoreState(null)}
           onConfirm={() => {
-            onClearAllData();
-            setPendingClearStore(false);
-            setShowStoreDanger(false);
+            const restored = pendingRestoreState;
+            setPendingRestoreState(null);
+            onRestoreBackup(restored);
           }}
         />
       )}

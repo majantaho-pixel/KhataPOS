@@ -153,9 +153,10 @@ export const KhataView: React.FC<KhataViewProps> = ({
   const handleSavePayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCustomer) return;
-    const amt = Math.round(parseFloat(payAmt) || 0);
-    if (amt <= 0) {
-      onNotify('Enter a valid payment amount');
+    const raw = Number(payAmt);
+    const amt = Number.isFinite(raw) ? Math.round(raw) : 0;
+    if (!Number.isFinite(raw) || raw <= 0 || amt <= 0) {
+      onNotify('Enter a valid positive payment amount');
       return;
     }
     onReceivePayment(activeCustomer.id, amt, payNote.trim() || 'Payment received');

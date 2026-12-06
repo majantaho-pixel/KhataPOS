@@ -8,12 +8,34 @@ export function isNativeCapacitorApp(): boolean {
   );
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
+}
+
+export function isValidCloudServerUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return true;
+    // Allow HTTP only for local development/testing on loopback
+    if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveApiBaseUrl(customServerUrl?: string): string {
   const trimmed = (customServerUrl || '').trim().replace(/\/+$/, '');
   if (trimmed) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      if (
+        parsed.protocol === 'https:' ||
+        (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname))
+      ) {
         return parsed.origin;
       }
     } catch {
@@ -23,13 +45,16 @@ export function resolveApiBaseUrl(customServerUrl?: string): string {
 
   if (typeof window !== 'undefined' && !isNativeCapacitorApp()) {
     const origin = window.location.origin;
-    if (origin.startsWith('http://') || origin.startsWith('https://')) {
+    if (origin.startsWith('https://') || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
       return '';
     }
   }
 
   const envUrl = String(import.meta.env.VITE_PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
-  return envUrl;
+  if (envUrl && isValidCloudServerUrl(envUrl)) {
+    return envUrl;
+  }
+  return '';
 }
 
 export function buildApiUrl(path: string, customServerUrl?: string): string {
@@ -49,12 +74,22 @@ export interface CloudSyncResponse {
   activeTokens: Record<string, string>;
   shareUrls: Record<string, string>;
   publicAppUrl: string;
+  deduplicated?: boolean;
+}
+
+export function generateSyncIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `sync_${crypto.randomUUID()}`;
+  }
+  return `sync_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export async function syncStoreToCloud(state: KiranaAppState): Promise<CloudSyncResponse> {
   const url = buildApiUrl('/api/sync', state.cloudServerUrl);
+  const idempotencyKey = state.pendingSyncKey || generateSyncIdempotencyKey();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Idempotency-Key': idempotencyKey,
   };
   if (state.storeId && state.syncSecret) {
     headers['X-Store-Id'] = state.storeId;
@@ -71,6 +106,7 @@ export async function syncStoreToCloud(state: KiranaAppState): Promise<CloudSync
       products: state.products,
       bills: state.bills,
       customers: state.customers,
+      idempotencyKey,
     }),
   });
 
@@ -86,7 +122,7 @@ export async function requestCustomerShareLink(
   state: KiranaAppState,
   customerId: string,
   regenerate = false
-): Promise<{ token: string; shareUrl: string; createdAt: string }> {
+): Promise<{ token: string; shareUrl: string; createdAt: string; expiresAt?: string }> {
   if (!state.storeId || !state.syncSecret) {
     throw new Error('Store must be synced online before generating a customer link');
   }

@@ -10,7 +10,7 @@ export interface ComputedLedgerEntry extends LedgerEntry {
 export interface CustomerAccounting {
   totalPayments: number;
   totalSupplied: number;
-  /** Net Balance = Total Payments Received - Total Goods/Services Supplied */
+  /** Net Balance = Total Goods Supplied - Total Payments Received. Positive = DEBIT (Red), Negative = CREDIT (Green), 0 = ZERO. */
   netBalance: number;
   status: BalanceStatus;
   absAmount: number;
@@ -18,16 +18,27 @@ export interface CustomerAccounting {
   computedLedger: ComputedLedgerEntry[];
 }
 
+export function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value);
+}
+
+export function roundWeightKg(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  // Use integer gram scaling (1000g = 1kg) to eliminate IEEE-754 floating-point drift
+  return Math.round(value * 1000) / 1000;
+}
+
 export function getBalanceStatus(netBalance: number): BalanceStatus {
-  if (netBalance > 0) return 'CREDIT';
-  if (netBalance < 0) return 'DEBIT';
+  if (netBalance > 0) return 'DEBIT';
+  if (netBalance < 0) return 'CREDIT';
   return 'ZERO';
 }
 
 export function formatBalanceSummary(netBalance: number): string {
   const abs = Math.abs(Math.round(netBalance));
-  if (netBalance > 0) return `Rs. ${abs.toLocaleString('en-US')} CREDIT`;
-  if (netBalance < 0) return `Rs. ${abs.toLocaleString('en-US')} DEBIT`;
+  if (netBalance > 0) return `Rs. ${abs.toLocaleString('en-US')} DEBIT`;
+  if (netBalance < 0) return `Rs. ${abs.toLocaleString('en-US')} CREDIT`;
   return 'ZERO';
 }
 
@@ -37,13 +48,27 @@ export function formatPlainRupees(netBalance: number): string {
 }
 
 export function computeLedgerAccounting(ledger: LedgerEntry[]): CustomerAccounting {
-  const safeLedger = Array.isArray(ledger) ? ledger : [];
+  const rawLedger = Array.isArray(ledger) ? ledger : [];
+
+  // Deduplicate exact repeated transaction IDs while preserving first occurrence
+  const seenIds = new Set<string>();
+  const safeLedger: LedgerEntry[] = [];
+  for (const entry of rawLedger) {
+    if (!entry || typeof entry !== 'object') continue;
+    const idStr = String(entry.id || '').trim();
+    if (idStr) {
+      if (seenIds.has(idStr)) continue;
+      seenIds.add(idStr);
+    }
+    safeLedger.push(entry);
+  }
 
   let totalPayments = 0;
   let totalSupplied = 0;
 
   for (const entry of safeLedger) {
-    const amt = Math.round(Number(entry.amount) || 0);
+    const rawAmt = Number(entry.amount);
+    const amt = Number.isFinite(rawAmt) ? Math.max(0, Math.round(rawAmt)) : 0;
     if (entry.type === 'payment') {
       totalPayments += amt;
     } else {
@@ -67,12 +92,14 @@ export function computeLedgerAccounting(ledger: LedgerEntry[]): CustomerAccounti
     return b.index - a.index;
   });
 
+  // Net Balance = Total Goods Supplied - Total Payments Received
   let runningNet = 0;
   const computedByIndex = new Map<number, ComputedLedgerEntry>();
 
   for (const item of indexed) {
-    const amt = Math.round(Number(item.entry.amount) || 0);
-    runningNet += item.entry.type === 'payment' ? amt : -amt;
+    const rawAmt = Number(item.entry.amount);
+    const amt = Number.isFinite(rawAmt) ? Math.max(0, Math.round(rawAmt)) : 0;
+    runningNet += item.entry.type === 'bill' ? amt : -amt;
     const runningStatus = getBalanceStatus(runningNet);
     computedByIndex.set(item.index, {
       ...item.entry,
@@ -86,7 +113,7 @@ export function computeLedgerAccounting(ledger: LedgerEntry[]): CustomerAccounti
 
   // Preserve display order (newest-first)
   const computedLedger = safeLedger.map((_, idx) => computedByIndex.get(idx)!);
-  const netBalance = totalPayments - totalSupplied;
+  const netBalance = totalSupplied - totalPayments;
   const status = getBalanceStatus(netBalance);
 
   return {
@@ -120,8 +147,8 @@ export function getTotalCustomerAdvanceCredit(customers: Customer[]): number {
 
 export function formatShareBalanceText(netBalance: number): string {
   const abs = Math.abs(Math.round(netBalance));
-  if (netBalance > 0) return `Rs. ${abs.toLocaleString('en-US')} (Advance)`;
-  if (netBalance < 0) return `Rs. ${abs.toLocaleString('en-US')} (Payable)`;
+  if (netBalance > 0) return `Rs. ${abs.toLocaleString('en-US')} (Payable)`;
+  if (netBalance < 0) return `Rs. ${abs.toLocaleString('en-US')} (Advance)`;
   return 'Rs. 0';
 }
 
@@ -158,7 +185,6 @@ export function buildCustomerShareMessage(params: {
     .replace(/\{balance\}|Rs\.\s*\[Amount\]|\[Amount\]/gi, balanceText)
     .replace(/\{ledgerLink\}|\[PERSONAL LEDGER LINK\]/gi, safeLink);
 
-  // If the owner typed a custom freeform note without placeholders, ensure name, balance, and link are included cleanly.
   if (template && template.trim()) {
     const hasName = msg.toLowerCase().includes(customer.name.toLowerCase());
     const hasBal =

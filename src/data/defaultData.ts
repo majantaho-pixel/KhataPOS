@@ -1,5 +1,5 @@
 import { KiranaAppState } from '../types.ts';
-import { computeLedgerAccounting } from '../utils/ledgerAccounting.ts';
+import { computeLedgerAccounting, roundCurrency, roundWeightKg } from '../utils/ledgerAccounting.ts';
 
 export const STORAGE_KEY = 'khatapos_live_v2';
 export const LEGACY_STORAGE_KEY = 'kirana_pos_prototype_v1';
@@ -18,6 +18,7 @@ export function createEmptyStoreState(): KiranaAppState {
     cloudServerUrl: '',
     language: 'en',
     appearanceDensity: 'comfortable',
+    showPopupCalculator: true,
     security: {
       pinHash: null,
       biometricEnabled: false,
@@ -55,24 +56,76 @@ export function normalizeKiranaState(
     ? rawBills.filter((b) => !DEMO_BILL_IDS.has(b.id))
     : rawBills;
 
-  const products = filteredProducts.map((p) => ({
-    ...p,
-    costPrice:
-      typeof p.costPrice === 'number' && p.costPrice >= 0
-        ? p.costPrice
-        : Math.round(p.price * 0.88),
-  }));
+  const seenProductIds = new Set<string>();
+  const products = filteredProducts
+    .filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id.trim().length > 0)
+    .filter((p) => {
+      if (seenProductIds.has(p.id)) return false;
+      seenProductIds.add(p.id);
+      return true;
+    })
+    .map((p) => {
+      const type = p.type === 'packed' ? 'packed' as const : 'loose' as const;
+      const price = Number.isFinite(Number(p.price)) && Number(p.price) > 0 ? roundCurrency(Number(p.price)) : 0;
+      const rawStock = Number(p.stock);
+      const stock = Number.isFinite(rawStock) && rawStock > 0
+        ? (type === 'loose' ? roundWeightKg(rawStock) : Math.round(rawStock))
+        : 0;
+      const rawLow = Number(p.lowLimit);
+      const lowLimit = Number.isFinite(rawLow) && rawLow >= 0
+        ? (type === 'loose' ? roundWeightKg(rawLow) : Math.round(rawLow))
+        : 5;
+      const costPrice =
+        typeof p.costPrice === 'number' && Number.isFinite(p.costPrice) && p.costPrice >= 0
+          ? roundCurrency(p.costPrice)
+          : Math.round(price * 0.88);
+      return {
+        ...p,
+        name: String(p.name || '').trim(),
+        type,
+        price,
+        costPrice,
+        stock,
+        lowLimit,
+      };
+    });
 
-  const customers = filteredCustomers.map((c) => {
-    const ledger = Array.isArray(c.ledger) ? c.ledger : [];
-    const acc = computeLedgerAccounting(ledger);
-    return {
-      ...c,
-      phone: typeof c.phone === 'string' ? c.phone : '',
-      ledger,
-      balance: acc.netBalance,
-    };
-  });
+  const seenCustomerIds = new Set<string>();
+  const customers = filteredCustomers
+    .filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && c.id.trim().length > 0)
+    .filter((c) => {
+      if (seenCustomerIds.has(c.id)) return false;
+      seenCustomerIds.add(c.id);
+      return true;
+    })
+    .map((c) => {
+      const rawLedger = Array.isArray(c.ledger) ? c.ledger : [];
+      const seenEntryIds = new Set<string>();
+      const ledger = rawLedger.filter((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const entryId = String(entry.id || '').trim();
+        if (entryId) {
+          if (seenEntryIds.has(entryId)) return false;
+          seenEntryIds.add(entryId);
+        }
+        return entry.type === 'bill' || entry.type === 'payment';
+      });
+      const acc = computeLedgerAccounting(ledger);
+      return {
+        ...c,
+        name: String(c.name || '').trim(),
+        phone: typeof c.phone === 'string' ? c.phone : '',
+        portalCode: typeof c.portalCode === 'string' ? c.portalCode : 'CUS-0000',
+        ledger: acc.computedLedger.map(({
+          runningNetBalance: _rnb,
+          runningStatus: _rs,
+          runningAbsAmount: _raa,
+          runningFormatted: _rf,
+          ...base
+        }) => base),
+        balance: acc.netBalance,
+      };
+    });
 
   const productByName = new Map(products.map((p) => [p.name, p]));
   const productById = new Map(products.map((p) => [p.id, p]));
@@ -80,60 +133,70 @@ export function normalizeKiranaState(
   const seenBillIds = new Set<string>();
   let maxBillNumber = 1000;
   for (const b of filteredBills) {
-    const match = /^B-(\d+)$/.exec(String(b.id || ''));
+    const match = /^B-(\d+)$/.exec(String(b?.id || ''));
     if (match) {
       const n = parseInt(match[1], 10);
       if (n > maxBillNumber) maxBillNumber = n;
     }
   }
 
-  const bills = filteredBills.map((b) => {
-    let uniqueId = String(b.id || '').trim();
-    if (!uniqueId || seenBillIds.has(uniqueId)) {
-      do {
-        maxBillNumber += 1;
-        uniqueId = `B-${maxBillNumber}`;
-      } while (seenBillIds.has(uniqueId));
-    }
-    seenBillIds.add(uniqueId);
+  const bills = filteredBills
+    .filter((b) => b && typeof b === 'object')
+    .map((b) => {
+      let uniqueId = String(b.id || '').trim();
+      if (!uniqueId || seenBillIds.has(uniqueId)) {
+        do {
+          maxBillNumber += 1;
+          uniqueId = `B-${maxBillNumber}`;
+        } while (seenBillIds.has(uniqueId));
+      }
+      seenBillIds.add(uniqueId);
 
-    const items = (b.items || []).map((item) => {
-      const matched =
-        (item.productId ? productById.get(item.productId) : undefined) ||
-        productByName.get(item.name);
-      const qty =
-        typeof item.qty === 'number' && item.qty > 0
-          ? item.qty
-          : item.rate > 0
-            ? Number((item.total / item.rate).toFixed(3))
-            : 1;
-      const costPrice =
-        typeof item.costPrice === 'number' && item.costPrice >= 0
-          ? item.costPrice
-          : matched
-            ? matched.costPrice
-            : Math.round(item.rate * 0.88);
-      const profit =
-        typeof item.profit === 'number'
-          ? item.profit
-          : Math.round(item.total - costPrice * qty);
-      return {
-        ...item,
-        productId: item.productId || matched?.id,
-        type: item.type || matched?.type,
-        qty,
-        costPrice,
-        profit,
-      };
+      const items = (Array.isArray(b.items) ? b.items : []).map((item) => {
+        const matched =
+          (item.productId ? productById.get(item.productId) : undefined) ||
+          productByName.get(item.name);
+        const type = item.type || matched?.type;
+        const rawQty =
+          typeof item.qty === 'number' && Number.isFinite(item.qty) && item.qty > 0
+            ? item.qty
+            : item.rate > 0
+              ? item.total / item.rate
+              : 1;
+        const qty = type === 'loose' ? roundWeightKg(rawQty) : Math.round(rawQty * 1000) / 1000;
+        const costPrice =
+          typeof item.costPrice === 'number' && Number.isFinite(item.costPrice) && item.costPrice >= 0
+            ? item.costPrice
+            : matched
+              ? matched.costPrice
+              : Math.round(item.rate * 0.88);
+        const total = Number.isFinite(Number(item.total)) ? roundCurrency(Number(item.total)) : 0;
+        const profit =
+          typeof item.profit === 'number' && Number.isFinite(item.profit)
+            ? roundCurrency(item.profit)
+            : Math.round(total - costPrice * qty);
+        return {
+          ...item,
+          productId: item.productId || matched?.id,
+          type,
+          qty,
+          costPrice,
+          total,
+          profit,
+        };
+      });
+
+      const computedTotal =
+        typeof b.total === 'number' && Number.isFinite(b.total) && b.total >= 0
+          ? roundCurrency(b.total)
+          : items.reduce((sum, it) => sum + it.total, 0);
+      const totalProfit =
+        typeof b.totalProfit === 'number' && Number.isFinite(b.totalProfit)
+          ? roundCurrency(b.totalProfit)
+          : items.reduce((sum, it) => sum + (it.profit || 0), 0);
+
+      return { ...b, id: uniqueId, total: computedTotal, items, totalProfit };
     });
-
-    const totalProfit =
-      typeof b.totalProfit === 'number'
-        ? b.totalProfit
-        : items.reduce((sum, it) => sum + (it.profit || 0), 0);
-
-    return { ...b, id: uniqueId, items, totalProfit };
-  });
 
   const rawSec = raw.security && typeof raw.security === 'object' ? raw.security : {};
 
@@ -148,6 +211,7 @@ export function normalizeKiranaState(
       typeof raw.cloudServerUrl === 'string' ? raw.cloudServerUrl : '',
     language: raw.language === 'ur' ? 'ur' : 'en',
     appearanceDensity: raw.appearanceDensity === 'compact' ? 'compact' : 'comfortable',
+    showPopupCalculator: raw.showPopupCalculator !== false,
     security: {
       pinHash: typeof rawSec.pinHash === 'string' ? rawSec.pinHash : null,
       biometricEnabled: Boolean(rawSec.biometricEnabled),
@@ -162,9 +226,114 @@ export function normalizeKiranaState(
     products,
     customers,
     bills,
-    pendingSync: typeof raw.pendingSync === 'number' ? raw.pendingSync : 0,
+    pendingSync: typeof raw.pendingSync === 'number' && raw.pendingSync >= 0 ? raw.pendingSync : 0,
+    pendingSyncKey: typeof raw.pendingSyncKey === 'string' ? raw.pendingSyncKey : undefined,
     lastSync: raw.lastSync || new Date().toISOString(),
   };
+}
+
+export function validateBackupData(
+  raw: unknown
+): { ok: true; state: KiranaAppState } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Backup file must contain a valid KhataPOS JSON object.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.products) || !Array.isArray(obj.customers) || !Array.isArray(obj.bills)) {
+    return {
+      ok: false,
+      error: 'Incomplete backup: missing products, customers, or bills arrays.',
+    };
+  }
+
+  for (let i = 0; i < obj.products.length; i += 1) {
+    const p = obj.products[i] as Record<string, unknown> | null;
+    if (
+      !p ||
+      typeof p !== 'object' ||
+      typeof p.id !== 'string' ||
+      !p.id.trim() ||
+      typeof p.name !== 'string' ||
+      !p.name.trim() ||
+      (p.type !== 'loose' && p.type !== 'packed') ||
+      typeof p.price !== 'number' ||
+      !Number.isFinite(p.price) ||
+      p.price <= 0 ||
+      typeof p.stock !== 'number' ||
+      !Number.isFinite(p.stock) ||
+      p.stock < 0
+    ) {
+      return {
+        ok: false,
+        error: `Invalid product record at index ${i}. Backup restore cancelled.`,
+      };
+    }
+  }
+
+  for (let i = 0; i < obj.customers.length; i += 1) {
+    const c = obj.customers[i] as Record<string, unknown> | null;
+    if (
+      !c ||
+      typeof c !== 'object' ||
+      typeof c.id !== 'string' ||
+      !c.id.trim() ||
+      typeof c.name !== 'string' ||
+      !c.name.trim()
+    ) {
+      return {
+        ok: false,
+        error: `Invalid customer record at index ${i}. Backup restore cancelled.`,
+      };
+    }
+    if (c.ledger !== undefined) {
+      if (!Array.isArray(c.ledger)) {
+        return {
+          ok: false,
+          error: `Corrupted ledger history for "${c.name}". Backup restore cancelled.`,
+        };
+      }
+      for (const entry of c.ledger as Record<string, unknown>[]) {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          typeof entry.id !== 'string' ||
+          (entry.type !== 'bill' && entry.type !== 'payment') ||
+          typeof entry.date !== 'string' ||
+          typeof entry.amount !== 'number' ||
+          !Number.isFinite(entry.amount) ||
+          entry.amount < 0
+        ) {
+          return {
+            ok: false,
+            error: `Invalid ledger transaction inside "${c.name}". Backup restore cancelled.`,
+          };
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < obj.bills.length; i += 1) {
+    const b = obj.bills[i] as Record<string, unknown> | null;
+    if (
+      !b ||
+      typeof b !== 'object' ||
+      typeof b.id !== 'string' ||
+      !b.id.trim() ||
+      typeof b.date !== 'string' ||
+      typeof b.total !== 'number' ||
+      !Number.isFinite(b.total) ||
+      b.total < 0 ||
+      !Array.isArray(b.items)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid bill record at index ${i}. Backup restore cancelled.`,
+      };
+    }
+  }
+
+  const normalized = normalizeKiranaState(raw as KiranaAppState, false);
+  return { ok: true, state: normalized };
 }
 
 export function formatWeight(kg: number): string {

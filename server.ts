@@ -22,15 +22,38 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+// Lightweight sliding-window rate limiter to protect API & token endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(req: express.Request, scope: string, maxPerMin = 120): boolean {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+  const key = `${scope}:${ip}`;
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= maxPerMin) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
 function resolvePublicBaseUrl(req: express.Request): string {
-  const forwardedHost = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-  const forwardedProto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  const forwardedHost = String(req.get('x-forwarded-host') || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+  const forwardedProto = String(req.get('x-forwarded-proto') || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
   const isLocalHost =
-    forwardedHost.startsWith('localhost') ||
-    forwardedHost.startsWith('127.0.0.1');
+    forwardedHost.startsWith('localhost') || forwardedHost.startsWith('127.0.0.1');
 
   if (forwardedHost && !isLocalHost) {
-    return `${forwardedProto === 'http' ? 'https' : forwardedProto}://${forwardedHost}`.replace(/\/+$/, '');
+    // Always enforce HTTPS URLs for non-local external hosts
+    return `https://${forwardedHost}`.replace(/\/+$/, '');
   }
   const envUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
   if (envUrl) return envUrl;
@@ -67,22 +90,61 @@ function isAllowedCorsOrigin(origin: string, req: express.Request): boolean {
   return false;
 }
 
+function isValidSyncBody(body: unknown): body is {
+  shopName?: string;
+  sharingPreference?: 'whatsapp' | 'sms';
+  customShareTemplate?: string;
+  products?: unknown[];
+  bills?: unknown[];
+  customers: unknown[];
+  idempotencyKey?: string;
+} {
+  if (!body || typeof body !== 'object') return false;
+  const b = body as Record<string, unknown>;
+  if (!Array.isArray(b.customers) || b.customers.length > 5000) return false;
+  if (b.products !== undefined && (!Array.isArray(b.products) || b.products.length > 5000)) {
+    return false;
+  }
+  if (b.bills !== undefined && (!Array.isArray(b.bills) || b.bills.length > 25000)) {
+    return false;
+  }
+  return true;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '5mb' }));
 
-  // Scoped CORS for Capacitor WebView & Same-Origin API calls (never wildcard * on authenticated routes)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (IS_PROD) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (req.path.startsWith('/api') || req.path.startsWith('/shared-ledger')) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+    }
+    next();
+  });
+
+  // Scoped CORS for Capacitor WebView & Same-Origin API calls
   app.use('/api', (req, res, next) => {
     const origin = String(req.get('origin') || '');
     if (origin && isAllowedCorsOrigin(origin, req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Store-Id');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Store-Id, X-Idempotency-Key'
+      );
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
+      return;
+    }
+    if (!checkRateLimit(req, 'api', 150)) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.' });
       return;
     }
     next();
@@ -96,17 +158,31 @@ async function startServer() {
     res.json({ publicAppUrl: resolvePublicBaseUrl(req) });
   });
 
-  // Sync store state to SQLite cloud backup
+  // Sync store state to SQLite cloud backup (idempotent & non-destructive multi-device merge)
   app.post('/api/sync', (req, res) => {
     try {
       const body = req.body;
-      if (!body || typeof body !== 'object' || !Array.isArray(body.customers)) {
+      if (!isValidSyncBody(body)) {
         res.status(400).json({ error: 'Invalid sync payload' });
         return;
       }
 
+      const idempotencyKey = String(
+        req.get('x-idempotency-key') || body.idempotencyKey || ''
+      ).trim().slice(0, 128);
+
       const { storeId, syncSecret } = extractStoreAuth(req);
       const baseUrl = resolvePublicBaseUrl(req);
+
+      const syncPayload = {
+        shopName: body.shopName,
+        sharingPreference: body.sharingPreference,
+        customShareTemplate: body.customShareTemplate,
+        products: body.products as never,
+        bills: body.bills as never,
+        customers: body.customers as never,
+        idempotencyKey: idempotencyKey || undefined,
+      };
 
       let result;
       if (storeId && syncSecret) {
@@ -114,9 +190,9 @@ async function startServer() {
           res.status(401).json({ error: 'Invalid store credentials' });
           return;
         }
-        result = syncExistingStore(storeId, body);
+        result = syncExistingStore(storeId, syncPayload);
       } else {
-        result = createNewStoreAndSync(body);
+        result = createNewStoreAndSync(syncPayload);
       }
 
       const shareUrls: Record<string, string> = {};
@@ -131,9 +207,10 @@ async function startServer() {
         activeTokens: result.activeTokens,
         shareUrls,
         publicAppUrl: baseUrl,
+        deduplicated: Boolean(result.deduplicated),
       });
-    } catch (err) {
-      console.error('Sync error:', err);
+    } catch {
+      console.error('Store sync failed');
       res.status(500).json({ error: 'Failed to synchronize store backup' });
     }
   });
@@ -147,13 +224,17 @@ async function startServer() {
     }
 
     const customerId = String(req.params.customerId || '').trim();
-    if (!customerId) {
-      res.status(400).json({ error: 'Missing customer ID' });
+    if (!customerId || customerId.length > 128) {
+      res.status(400).json({ error: 'Missing or invalid customer ID' });
       return;
     }
 
     const regenerate = Boolean(req.body?.regenerate);
-    const created = getOrCreateCustomerShareToken(storeId, customerId, regenerate);
+    const expiresInDays =
+      typeof req.body?.expiresInDays === 'number' && Number.isFinite(req.body.expiresInDays)
+        ? req.body.expiresInDays
+        : 90;
+    const created = getOrCreateCustomerShareToken(storeId, customerId, regenerate, expiresInDays);
     if (!created) {
       res.status(404).json({ error: 'Customer not found in synced records. Sync store first.' });
       return;
@@ -165,6 +246,7 @@ async function startServer() {
       token: created.token,
       shareUrl,
       createdAt: created.createdAt,
+      expiresAt: created.expiresAt,
     });
   });
 
@@ -177,8 +259,8 @@ async function startServer() {
     }
 
     const customerId = String(req.params.customerId || '').trim();
-    if (!customerId) {
-      res.status(400).json({ error: 'Missing customer ID' });
+    if (!customerId || customerId.length > 128) {
+      res.status(400).json({ error: 'Missing or invalid customer ID' });
       return;
     }
 
@@ -195,6 +277,10 @@ async function startServer() {
     }
 
     const customerId = String(req.params.customerId || '').trim();
+    if (!customerId || customerId.length > 128) {
+      res.status(400).json({ error: 'Missing or invalid customer ID' });
+      return;
+    }
     const ok = clearCustomerKhataTx(storeId, customerId);
     if (!ok) {
       res.status(404).json({ error: 'Customer not found' });
@@ -203,7 +289,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Atomic customer delete (cascades share tokens)
+  // Atomic customer delete (cascades share tokens & records tombstone)
   app.delete('/api/customers/:customerId', (req, res) => {
     const { storeId, syncSecret } = extractStoreAuth(req);
     if (!verifyStoreSecret(storeId, syncSecret)) {
@@ -212,6 +298,10 @@ async function startServer() {
     }
 
     const customerId = String(req.params.customerId || '').trim();
+    if (!customerId || customerId.length > 128) {
+      res.status(400).json({ error: 'Missing or invalid customer ID' });
+      return;
+    }
     const ok = deleteCustomerTx(storeId, customerId);
     if (!ok) {
       res.status(404).json({ error: 'Customer not found' });
@@ -225,7 +315,7 @@ async function startServer() {
     const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     const record = getPublicLedgerByToken(token);
     if (!record) {
-      res.status(404).json({ error: 'Ledger link is invalid or has been revoked.' });
+      res.status(404).json({ error: 'Ledger link is invalid, expired, or has been revoked.' });
       return;
     }
 
@@ -243,12 +333,18 @@ async function startServer() {
 
   // Server-Rendered Customer Portal Page with full Open Graph WhatsApp link preview tags
   app.get('/shared-ledger', (req, res) => {
+    if (!checkRateLimit(req, 'portal', 120)) {
+      res.status(429).send('Too many requests. Please try again shortly.');
+      return;
+    }
+
     const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     const baseUrl = resolvePublicBaseUrl(req);
     const record = getPublicLedgerByToken(token);
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
 
     if (!record) {
       res.status(404).send(renderRevokedPortalHtml(baseUrl));
@@ -258,7 +354,7 @@ async function startServer() {
     res.status(200).send(renderSharedLedgerHtml({ record, token, baseUrl }));
   });
 
-  // Serve static public assets explicitly (ensuring OG preview PNG always serves cleanly)
+  // Serve static public assets explicitly
   const publicDir = path.resolve(__dirname, 'public');
   if (fs.existsSync(publicDir)) {
     app.use(express.static(publicDir));
@@ -283,7 +379,7 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start KhataPOS server:', err);
+startServer().catch(() => {
+  console.error('Failed to start KhataPOS server');
   process.exit(1);
 });

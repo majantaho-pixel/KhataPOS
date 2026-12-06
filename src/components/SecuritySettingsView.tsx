@@ -18,7 +18,7 @@ import {
   isSecurityConfigured,
   isValidPinFormat,
   registerWebBiometricCredential,
-  verifySecretHash,
+  verifySecretHashWithMigration,
 } from '../utils/security';
 
 interface SecuritySettingsViewProps {
@@ -36,6 +36,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
 }) => {
   const [biometricCap, setBiometricCap] = useState<{
     available: boolean;
+    strongKeystore?: boolean;
     mode: 'android' | 'webauthn' | 'none';
   }>({ available: false, mode: 'none' });
 
@@ -66,8 +67,8 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
         onNotify('Enter your existing PIN first');
         return;
       }
-      const ok = await verifySecretHash(currentPin, security.pinHash);
-      if (!ok) {
+      const check = await verifySecretHashWithMigration(currentPin, security.pinHash);
+      if (!check.valid) {
         onNotify('Existing PIN is incorrect');
         return;
       }
@@ -109,8 +110,8 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
     if (!hasPin || pinBusy) return;
     setPinBusy(true);
     try {
-      const ok = await verifySecretHash(removePinInput, security.pinHash);
-      if (!ok) {
+      const check = await verifySecretHashWithMigration(removePinInput, security.pinHash);
+      if (!check.valid) {
         onNotify('Incorrect PIN');
         return;
       }
@@ -402,7 +403,9 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
               <p className="text-xs text-slate-500 mt-0.5">
                 {biometricCap.available
                   ? biometricCap.mode === 'android'
-                    ? 'Uses native Android fingerprint / biometric hardware. PIN remains available as fallback.'
+                    ? biometricCap.strongKeystore
+                      ? 'Hardware Android Keystore BiometricPrompt enabled with PIN fallback.'
+                      : 'Uses native Android fingerprint / device biometric hardware. PIN remains available as fallback.'
                     : 'Uses your device platform biometric authenticator with PIN fallback.'
                   : 'Device biometric hardware is not detected in this browser — PIN authentication remains active.'}
               </p>
@@ -431,7 +434,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
             <div>
               <h4 className="text-sm font-bold text-slate-900">App Login Protection (App Lock)</h4>
               <p className="text-xs text-slate-500 mt-0.5">
-                Require PIN or biometric authentication every time KhataPOS is opened.
+                Require PIN or biometric authentication when opening KhataPOS and when resuming from the background.
               </p>
             </div>
           </div>

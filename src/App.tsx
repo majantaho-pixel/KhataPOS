@@ -11,6 +11,7 @@ import {
   X,
   ArrowRight,
   Settings,
+  Calculator,
 } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
 import {
@@ -34,16 +35,22 @@ import {
   normalizeKiranaState,
   formatWeight,
 } from './data/defaultData';
-import { computeCustomerAccounting } from './utils/ledgerAccounting';
+import {
+  computeCustomerAccounting,
+  roundCurrency,
+  roundWeightKg,
+} from './utils/ledgerAccounting';
 import {
   clearCustomerKhataRemote,
   deleteCustomerRemote,
+  generateSyncIdempotencyKey,
   isCloudReachableFromRuntime,
+  isValidCloudServerUrl,
   requestCustomerShareLink,
   revokeCustomerShareLink,
   syncStoreToCloud,
 } from './utils/cloudSync';
-import { isSecurityConfigured } from './utils/security';
+import { isBiometricPromptActive, isSecurityConfigured } from './utils/security';
 import { LooseCalculatorModal } from './components/LooseCalculatorModal';
 import { CartPanel } from './components/CartPanel';
 import { ReceiptModal } from './components/ReceiptModal';
@@ -54,6 +61,7 @@ import { SettingsView } from './components/SettingsView';
 import { AddCustomerModal } from './components/AddCustomerModal';
 import { AuthGateModal } from './components/AuthGateModal';
 import { DeleteWarningModal } from './components/DeleteWarningModal';
+import { PopupCalculatorModal } from './components/PopupCalculatorModal';
 import { BrandMark, SplashLogo } from './components/SplashLogo';
 
 function loadInitialState(): KiranaAppState {
@@ -83,11 +91,12 @@ function loadInitialState(): KiranaAppState {
 type ProtectedWorkflow =
   | { action: 'clear-khata'; customer: Customer; step: 'confirm' | 'auth' }
   | { action: 'delete-customer'; customer: Customer; step: 'confirm' | 'auth' | 'final-confirm' }
+  | { action: 'clear-all-data'; step: 'confirm' | 'auth' | 'final-confirm' }
   | null;
 
 interface VerifiedActionProof {
   nonce: string;
-  action: 'clear-khata' | 'delete-customer';
+  action: 'clear-khata' | 'delete-customer' | 'clear-all-data';
   customerId: string;
   issuedAt: number;
 }
@@ -128,8 +137,11 @@ export default function App() {
   const [isAppLocked, setIsAppLocked] = useState<boolean>(() =>
     Boolean(state.security?.appLockEnabled && isSecurityConfigured(state.security))
   );
+  const [calculatorOpen, setCalculatorOpen] = useState<boolean>(false);
   const [protectedWorkflow, setProtectedWorkflow] = useState<ProtectedWorkflow>(null);
   const authProofRef = useRef<VerifiedActionProof | null>(null);
+  const lastBackgroundAtRef = useRef<number | null>(null);
+  const isSubmittingBillRef = useRef<boolean>(false);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -185,6 +197,7 @@ export default function App() {
           syncSecret: res.syncSecret || current.syncSecret,
           customers: syncedCustomers,
           pendingSync: 0,
+          pendingSyncKey: undefined,
           lastSync: res.lastSync,
         };
         saveToLocal(synced);
@@ -195,6 +208,7 @@ export default function App() {
         const pendingFallback: KiranaAppState = {
           ...current,
           pendingSync: Math.max(1, current.pendingSync || 0),
+          pendingSyncKey: current.pendingSyncKey || generateSyncIdempotencyKey(),
         };
         saveToLocal(pendingFallback);
         if (showSuccessToast) showToast('Cloud sync failed — changes kept locally');
@@ -211,6 +225,9 @@ export default function App() {
       const updated: KiranaAppState = {
         ...nextState,
         pendingSync: recordPending ? (nextState.pendingSync || 0) + 1 : nextState.pendingSync,
+        pendingSyncKey: recordPending
+          ? nextState.pendingSyncKey || generateSyncIdempotencyKey()
+          : nextState.pendingSyncKey,
       };
       saveToLocal(updated);
 
@@ -224,6 +241,53 @@ export default function App() {
   const runCloudSync = useCallback(() => {
     void executeCloudSync(stateRef.current, true);
   }, [executeCloudSync]);
+
+  // Phase 1: Automatic App Lock when returning from background / screen lock
+  useEffect(() => {
+    const markBackground = () => {
+      if (isBiometricPromptActive()) return;
+      lastBackgroundAtRef.current = Date.now();
+    };
+
+    const handleResume = (requireDelayMs: number) => {
+      if (isBiometricPromptActive()) {
+        lastBackgroundAtRef.current = null;
+        return;
+      }
+      const sec = stateRef.current.security;
+      const shouldProtect = Boolean(sec?.appLockEnabled && isSecurityConfigured(sec));
+      if (!shouldProtect) {
+        lastBackgroundAtRef.current = null;
+        return;
+      }
+      const hiddenAt = lastBackgroundAtRef.current;
+      lastBackgroundAtRef.current = null;
+      if (hiddenAt !== null && Date.now() - hiddenAt >= requireDelayMs) {
+        setCalculatorOpen(false);
+        setIsAppLocked(true);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        markBackground();
+      } else if (document.visibilityState === 'visible') {
+        handleResume(2000);
+      }
+    };
+
+    const onNativePause = () => markBackground();
+    const onNativeResume = () => handleResume(0);
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('pause', onNativePause);
+    document.addEventListener('resume', onNativeResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('pause', onNativePause);
+      document.removeEventListener('resume', onNativeResume);
+    };
+  }, []);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -263,6 +327,7 @@ export default function App() {
               shareUrl: synced.shareUrls[c.id] || null,
             })),
             pendingSync: 0,
+            pendingSyncKey: undefined,
             lastSync: synced.lastSync,
           };
           saveToLocal(updated);
@@ -385,114 +450,160 @@ export default function App() {
   };
 
   const handleFinalizeBill = () => {
-    if (cart.length === 0) return;
-    const activeCustId = selectedCustomerId || state.customers[0]?.id || '';
-    if (paymentMode === 'Udhar' && !activeCustId) {
-      showToast('Please add or select a customer for Udhar');
-      return;
-    }
-
-    const total = cart.reduce((sum, item) => sum + item.total, 0);
-    const nowIso = new Date().toISOString();
-    const existingBillIds = new Set(state.bills.map((b) => b.id));
-    let maxBillNum = 1000;
-    for (const b of state.bills) {
-      const match = /^B-(\d+)$/.exec(b.id);
-      if (match) {
-        const num = parseInt(match[1], 10);
-        if (num > maxBillNum) maxBillNum = num;
+    if (cart.length === 0 || isSubmittingBillRef.current) return;
+    isSubmittingBillRef.current = true;
+    try {
+      const currentState = stateRef.current;
+      const activeCustId = selectedCustomerId || currentState.customers[0]?.id || '';
+      if (paymentMode === 'Udhar' && !activeCustId) {
+        showToast('Please add or select a customer for Udhar');
+        return;
       }
-    }
-    let candidateNum = Math.max(maxBillNum + 1, 1001 + state.bills.length);
-    while (existingBillIds.has(`B-${candidateNum}`)) {
-      candidateNum += 1;
-    }
-    const billId = `B-${candidateNum}`;
 
-    const nextProducts = state.products.map((p) => {
-      const deducted = cart
-        .filter((c) => c.productId === p.id)
-        .reduce((s, c) => s + c.qty, 0);
-      if (deducted === 0) return p;
-      return {
-        ...p,
-        stock: Math.max(0, Number((p.stock - deducted).toFixed(3))),
-      };
-    });
-
-    let customerName = 'Walk-in Customer';
-    let billCustId: string | null = null;
-    let nextCustomers = state.customers;
-
-    if (paymentMode === 'Udhar') {
-      const cust = state.customers.find((c) => c.id === activeCustId);
-      if (cust) {
-        customerName = cust.name;
-        billCustId = cust.id;
-        nextCustomers = state.customers.map((c) => {
-          if (c.id !== cust.id) return c;
-          const nextLedger = [
-            {
-              id: `l_${Date.now()}`,
-              type: 'bill' as const,
-              date: nowIso,
-              amount: total,
-              items: cart.map((ci) => ({
-                name: ci.name,
-                qtyLabel: ci.qtyLabel,
-                total: ci.total,
-              })),
-            },
-            ...c.ledger,
-          ];
-          const acc = computeCustomerAccounting({ ledger: nextLedger });
-          return {
-            ...c,
-            balance: acc.netBalance,
-            ledger: nextLedger,
-          };
-        });
+      // Aggregate requested quantity per product across ALL cart lines to prevent overselling
+      const requestedByProduct = new Map<string, number>();
+      for (const item of cart) {
+        const currentReq = requestedByProduct.get(item.productId) || 0;
+        requestedByProduct.set(
+          item.productId,
+          item.type === 'loose'
+            ? roundWeightKg(currentReq + item.qty)
+            : Math.round(currentReq + item.qty)
+        );
       }
-    }
 
-    const billItems = cart.map((c) => {
-      const itemProfit = Math.round(c.total - c.costPrice * c.qty);
-      return {
-        productId: c.productId,
-        name: c.name,
-        type: c.type,
-        qty: c.qty,
-        qtyLabel: c.qtyLabel,
-        rate: c.rate,
-        costPrice: c.costPrice,
-        total: c.total,
-        profit: itemProfit,
+      for (const [productId, reqQty] of requestedByProduct.entries()) {
+        const prod = currentState.products.find((p) => p.id === productId);
+        if (!prod) {
+          showToast('One of the items in your bill is no longer in inventory');
+          return;
+        }
+        const avail = prod.type === 'loose' ? roundWeightKg(prod.stock) : Math.round(prod.stock);
+        if (reqQty > avail) {
+          showToast(
+            `Not enough "${prod.name}" in stock (Available: ${
+              prod.type === 'loose' ? formatWeight(avail) : `${avail} pcs`
+            })`
+          );
+          return;
+        }
+      }
+
+      const total = roundCurrency(cart.reduce((sum, item) => sum + roundCurrency(item.total), 0));
+      if (!Number.isFinite(total) || total <= 0) {
+        showToast('Bill total must be greater than Rs. 0');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingBillIds = new Set(currentState.bills.map((b) => b.id));
+      let maxBillNum = 1000;
+      for (const b of currentState.bills) {
+        const match = /^B-(\d+)$/.exec(b.id);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (num > maxBillNum) maxBillNum = num;
+        }
+      }
+      let candidateNum = Math.max(maxBillNum + 1, 1001 + currentState.bills.length);
+      while (existingBillIds.has(`B-${candidateNum}`)) {
+        candidateNum += 1;
+      }
+      const billId = `B-${candidateNum}`;
+
+      const nextProducts = currentState.products.map((p) => {
+        const deducted = requestedByProduct.get(p.id) || 0;
+        if (deducted === 0) return p;
+        const remaining =
+          p.type === 'loose'
+            ? Math.max(0, roundWeightKg(p.stock - deducted))
+            : Math.max(0, Math.round(p.stock - deducted));
+        return {
+          ...p,
+          stock: remaining,
+        };
+      });
+
+      let customerName = 'Walk-in Customer';
+      let billCustId: string | null = null;
+      let nextCustomers = currentState.customers;
+
+      if (paymentMode === 'Udhar') {
+        const cust = currentState.customers.find((c) => c.id === activeCustId);
+        if (cust) {
+          customerName = cust.name;
+          billCustId = cust.id;
+          const entryId = `l_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          nextCustomers = currentState.customers.map((c) => {
+            if (c.id !== cust.id) return c;
+            const nextLedger = [
+              {
+                id: entryId,
+                type: 'bill' as const,
+                date: nowIso,
+                amount: total,
+                items: cart.map((ci) => ({
+                  name: ci.name,
+                  qtyLabel: ci.qtyLabel,
+                  total: roundCurrency(ci.total),
+                })),
+              },
+              ...c.ledger,
+            ];
+            const acc = computeCustomerAccounting({ ledger: nextLedger });
+            return {
+              ...c,
+              balance: acc.netBalance,
+              ledger: nextLedger,
+            };
+          });
+        }
+      }
+
+      const billItems = cart.map((c) => {
+        const cleanTotal = roundCurrency(c.total);
+        const itemProfit = Math.round(cleanTotal - c.costPrice * c.qty);
+        return {
+          productId: c.productId,
+          name: c.name,
+          type: c.type,
+          qty: c.type === 'loose' ? roundWeightKg(c.qty) : c.qty,
+          qtyLabel: c.qtyLabel,
+          rate: c.rate,
+          costPrice: c.costPrice,
+          total: cleanTotal,
+          profit: itemProfit,
+        };
+      });
+
+      const newBill: Bill = {
+        id: billId,
+        date: nowIso,
+        paymentMode,
+        customerName,
+        customerId: billCustId,
+        total,
+        totalProfit: billItems.reduce((sum, it) => sum + (it.profit || 0), 0),
+        items: billItems,
       };
-    });
 
-    const newBill: Bill = {
-      id: billId,
-      date: nowIso,
-      paymentMode,
-      customerName,
-      customerId: billCustId,
-      total,
-      totalProfit: billItems.reduce((sum, it) => sum + (it.profit || 0), 0),
-      items: billItems,
-    };
+      const nextState: KiranaAppState = {
+        ...currentState,
+        products: nextProducts,
+        customers: nextCustomers,
+        bills: [newBill, ...currentState.bills],
+      };
 
-    const nextState: KiranaAppState = {
-      ...state,
-      products: nextProducts,
-      customers: nextCustomers,
-      bills: [newBill, ...state.bills],
-    };
-
-    persistState(nextState, true);
-    setCart([]);
-    setMobileCartOpen(false);
-    setActiveReceipt(newBill);
-    showToast(offline ? 'Bill saved locally (Offline)' : 'Bill saved & syncing!');
+      persistState(nextState, true);
+      setCart([]);
+      setMobileCartOpen(false);
+      setActiveReceipt(newBill);
+      showToast(offline ? 'Bill saved locally (Offline)' : 'Bill saved & syncing!');
+    } finally {
+      window.setTimeout(() => {
+        isSubmittingBillRef.current = false;
+      }, 250);
+    }
   };
 
   /* ---------------- KHATA & STOCK HANDLERS ---------------- */
@@ -528,14 +639,19 @@ export default function App() {
   };
 
   const handleReceivePayment = (customerId: string, amount: number, note: string) => {
-    const nextCustomers = state.customers.map((c) => {
+    const cleanAmt = roundCurrency(amount);
+    if (!Number.isFinite(amount) || cleanAmt <= 0) {
+      showToast('Enter a valid positive payment amount');
+      return;
+    }
+    const nextCustomers = stateRef.current.customers.map((c) => {
       if (c.id !== customerId) return c;
       const nextLedger = [
         {
-          id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           type: 'payment' as const,
           date: new Date().toISOString(),
-          amount,
+          amount: cleanAmt,
           note,
         },
         ...c.ledger,
@@ -547,12 +663,12 @@ export default function App() {
         ledger: nextLedger,
       };
     });
-    persistState({ ...state, customers: nextCustomers }, true);
-    showToast(`Payment Rs. ${amount.toLocaleString()} recorded`);
+    persistState({ ...stateRef.current, customers: nextCustomers }, true);
+    showToast(`Payment Rs. ${cleanAmt.toLocaleString()} recorded`);
   };
 
   const consumeValidProof = (
-    action: 'clear-khata' | 'delete-customer',
+    action: 'clear-khata' | 'delete-customer' | 'clear-all-data',
     customerId: string,
     nonce: string
   ): boolean => {
@@ -619,6 +735,21 @@ export default function App() {
     showToast('Customer Khata cleared to Rs. 0');
   };
 
+  const executeAuthorizedClearAllData = (nonce: string) => {
+    if (!consumeValidProof('clear-all-data', '__STORE__', nonce)) {
+      showToast('Security verification required before erasing store data');
+      return;
+    }
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    const fresh = createEmptyStoreState();
+    saveToLocal(fresh);
+    setCart([]);
+    setSelectedCustomerId('');
+    setIsAppLocked(false);
+    showToast('All store data erased');
+  };
+
   const handleRequestClearKhata = (customer: Customer) => {
     authProofRef.current = null;
     setProtectedWorkflow({ action: 'clear-khata', customer, step: 'confirm' });
@@ -627,6 +758,11 @@ export default function App() {
   const handleRequestDeleteCustomer = (customer: Customer) => {
     authProofRef.current = null;
     setProtectedWorkflow({ action: 'delete-customer', customer, step: 'confirm' });
+  };
+
+  const handleRequestClearAllData = () => {
+    authProofRef.current = null;
+    setProtectedWorkflow({ action: 'clear-all-data', step: 'confirm' });
   };
 
   const handleEnsureCustomerShareLink = useCallback(
@@ -721,7 +857,11 @@ export default function App() {
   };
 
   const handleUpdateCloudServerUrl = (url: string) => {
-    persistState({ ...state, cloudServerUrl: url }, false);
+    if (!isValidCloudServerUrl(url)) {
+      showToast('Remote cloud servers must use HTTPS (e.g. https://your-server.com)');
+      return;
+    }
+    persistState({ ...stateRef.current, cloudServerUrl: url }, false);
     showToast(url ? 'Cloud Server URL saved' : 'Using default app server URL');
   };
 
@@ -733,6 +873,12 @@ export default function App() {
   const handleUpdateAppearanceDensity = (appearanceDensity: AppDensity) => {
     persistState({ ...stateRef.current, appearanceDensity }, false);
     showToast(appearanceDensity === 'compact' ? 'Compact display active' : 'Comfortable display active');
+  };
+
+  const handleUpdateShowPopupCalculator = (showPopupCalculator: boolean) => {
+    if (!showPopupCalculator) setCalculatorOpen(false);
+    persistState({ ...stateRef.current, showPopupCalculator }, false);
+    showToast(showPopupCalculator ? 'Popup Calculator shown in header' : 'Popup Calculator hidden');
   };
 
   const handleUpdateSecurity = (nextSecurity: SecuritySettings) => {
@@ -774,17 +920,6 @@ export default function App() {
     showToast(`Backup restored (${merged.products.length} items, ${merged.customers.length} customers)`);
   };
 
-  const handleClearAllData = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(LEGACY_STORAGE_KEY);
-    const fresh = createEmptyStoreState();
-    saveToLocal(fresh);
-    setCart([]);
-    setSelectedCustomerId('');
-    setIsAppLocked(false);
-    showToast('All store data erased');
-  };
-
   /* ---------------- FILTERED POS PRODUCTS ---------------- */
   const filteredProducts = state.products.filter((p) => {
     const matchFilter = posFilter === 'all' || p.type === posFilter;
@@ -810,6 +945,7 @@ export default function App() {
   const language: AppLanguage = state.language === 'ur' ? 'ur' : 'en';
   const appearanceDensity: AppDensity =
     state.appearanceDensity === 'compact' ? 'compact' : 'comfortable';
+  const showPopupCalculator = state.showPopupCalculator !== false;
   const isCompact = appearanceDensity === 'compact';
 
   const handleSelectNavTab = (tab: TabId) => {
@@ -829,14 +965,14 @@ export default function App() {
 
       {/* Sticky Top Bar (3-zone on desktop, compact 2-zone on mobile) */}
       <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200 no-print">
-        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
+        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-6">
           <button
             type="button"
             onClick={() => handleSelectNavTab('pos')}
-            className="flex items-center gap-2.5 text-base sm:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 text-left"
+            className="flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 text-left min-w-0"
           >
             <BrandMark className="w-8 h-8 shrink-0" />
-            <span className="truncate max-w-[170px] sm:max-w-[240px]">{displayBrand}</span>
+            <span className="truncate max-w-[130px] sm:max-w-[240px]">{displayBrand}</span>
           </button>
 
           <nav className="hidden md:flex items-center gap-6" aria-label="Primary navigation">
@@ -860,37 +996,55 @@ export default function App() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={toggleNetworkSimulation}
-            title="Tap to simulate Offline / Online mode"
-            className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              isSyncing
-                ? 'bg-blue-50 text-blue-700 border-blue-200'
-                : offline
-                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-            }`}
-          >
-            {isSyncing ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            ) : offline ? (
-              <WifiOff className="w-3.5 h-3.5" />
-            ) : (
-              <Wifi className="w-3.5 h-3.5" />
+          <div className="flex items-center gap-2 shrink-0">
+            {showPopupCalculator && (
+              <button
+                type="button"
+                onClick={() => setCalculatorOpen((prev) => !prev)}
+                aria-label="Open Quick Calculator"
+                title="Quick Calculator"
+                className={`min-h-[36px] min-w-[36px] px-2.5 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                  calculatorOpen
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                }`}
+              >
+                <Calculator className="w-4 h-4" />
+              </button>
             )}
-            <span className="tabular-nums">
-              {isSyncing
-                ? 'Syncing...'
-                : offline
-                  ? state.pendingSync > 0
-                    ? `Offline · ${state.pendingSync} Pending`
-                    : 'Offline · Local'
-                  : state.pendingSync > 0
-                    ? `Online · ${state.pendingSync} Pending`
-                    : 'Online · Synced'}
-            </span>
-          </button>
+
+            <button
+              type="button"
+              onClick={toggleNetworkSimulation}
+              title="Tap to simulate Offline / Online mode"
+              className={`min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                isSyncing
+                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                  : offline
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}
+            >
+              {isSyncing ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : offline ? (
+                <WifiOff className="w-3.5 h-3.5" />
+              ) : (
+                <Wifi className="w-3.5 h-3.5" />
+              )}
+              <span className="tabular-nums">
+                {isSyncing
+                  ? 'Syncing...'
+                  : offline
+                    ? state.pendingSync > 0
+                      ? `Offline · ${state.pendingSync} Pending`
+                      : 'Offline · Local'
+                    : state.pendingSync > 0
+                      ? `Online · ${state.pendingSync} Pending`
+                      : 'Online · Synced'}
+              </span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -1096,6 +1250,7 @@ export default function App() {
             cloudServerUrl={state.cloudServerUrl || ''}
             language={language}
             appearanceDensity={appearanceDensity}
+            showPopupCalculator={showPopupCalculator}
             security={state.security || {}}
             products={state.products}
             customers={state.customers}
@@ -1110,13 +1265,14 @@ export default function App() {
             onUpdateCloudServerUrl={handleUpdateCloudServerUrl}
             onUpdateLanguage={handleUpdateLanguage}
             onUpdateAppearanceDensity={handleUpdateAppearanceDensity}
+            onUpdateShowPopupCalculator={handleUpdateShowPopupCalculator}
             onUpdateSecurity={handleUpdateSecurity}
             onLockNow={() => setIsAppLocked(true)}
             onReplaySplash={() => setShowSplash(true)}
             onSyncNow={runCloudSync}
             onDownloadBackup={handleDownloadBackup}
             onRestoreBackup={handleRestoreBackup}
-            onClearAllData={handleClearAllData}
+            onRequestClearAllData={handleRequestClearAllData}
             onOpenReceipt={(bill) => setActiveReceipt(bill)}
             onNotify={showToast}
           />
@@ -1242,18 +1398,27 @@ export default function App() {
         />
       )}
 
+      {/* Floating Popup Calculator Modal (Session-only scratchpad, zero financial persistence) */}
+      {showPopupCalculator && calculatorOpen && (
+        <PopupCalculatorModal onClose={() => setCalculatorOpen(false)} />
+      )}
+
       {/* Step 1: Confirmation Warning before Security Auth Gate */}
       {protectedWorkflow?.step === 'confirm' && (
         <DeleteWarningModal
           title={
             protectedWorkflow.action === 'clear-khata'
               ? `Clear Khata for "${protectedWorkflow.customer.name}"?`
-              : `Delete Customer "${protectedWorkflow.customer.name}"?`
+              : protectedWorkflow.action === 'delete-customer'
+                ? `Delete Customer "${protectedWorkflow.customer.name}"?`
+                : 'Erase All Store Data?'
           }
           warningMessage={
             protectedWorkflow.action === 'clear-khata'
               ? `Are you sure you want to clear all ${protectedWorkflow.customer.ledger.length} transaction entries for "${protectedWorkflow.customer.name}" and reset their balance to Rs. 0? You will be asked to verify with PIN or Biometric authentication next.`
-              : `Warning: This will permanently delete "${protectedWorkflow.customer.name}", all ${protectedWorkflow.customer.ledger.length} Khata entries, and revoke any shared web links. Owner authentication is required before deletion.`
+              : protectedWorkflow.action === 'delete-customer'
+                ? `Warning: This will permanently delete "${protectedWorkflow.customer.name}", all ${protectedWorkflow.customer.ledger.length} Khata entries, and revoke any shared web links. Owner authentication is required before deletion.`
+                : `Warning: This will permanently erase all ${state.products.length} products, all ${state.customers.length} customers & Khata ledgers, and all ${state.bills.length} saved bills from this device. Owner PIN or Biometric authentication is required.`
           }
           confirmLabel={
             protectedWorkflow.action === 'clear-khata'
@@ -1271,16 +1436,22 @@ export default function App() {
         />
       )}
 
-      {/* Step 2: Mandatory Owner Security Authentication Gate (Clear Khata / Delete Customer) */}
+      {/* Step 2: Mandatory Owner Security Authentication Gate (Clear Khata / Delete Customer / Erase All Data) */}
       {protectedWorkflow?.step === 'auth' && (
         <AuthGateModal
           mode="action-verify"
           title={
             protectedWorkflow.action === 'clear-khata'
               ? 'Verify to Clear Customer Khata'
-              : 'Verify to Delete Customer'
+              : protectedWorkflow.action === 'delete-customer'
+                ? 'Verify to Delete Customer'
+                : 'Verify to Erase All Store Data'
           }
-          subtitle={`Confirm identity for "${protectedWorkflow.customer.name}"`}
+          subtitle={
+            protectedWorkflow.action === 'clear-all-data'
+              ? `Confirm store owner identity for "${displayBrand}"`
+              : `Confirm identity for "${protectedWorkflow.customer.name}"`
+          }
           security={state.security || {}}
           onUpdateSecurity={handleUpdateSecurity}
           onCancel={() => {
@@ -1302,19 +1473,26 @@ export default function App() {
             }
             const nonce = generateActionNonce();
             const target = protectedWorkflow;
+            const targetEntityId =
+              target.action === 'clear-all-data' ? '__STORE__' : target.customer.id;
             authProofRef.current = {
               nonce,
               action: target.action,
-              customerId: target.customer.id,
+              customerId: targetEntityId,
               issuedAt: Date.now(),
             };
             if (target.action === 'clear-khata') {
               setProtectedWorkflow(null);
               void executeAuthorizedClearKhata(target.customer.id, nonce);
-            } else {
+            } else if (target.action === 'delete-customer') {
               setProtectedWorkflow({
                 action: 'delete-customer',
                 customer: target.customer,
+                step: 'final-confirm',
+              });
+            } else {
+              setProtectedWorkflow({
+                action: 'clear-all-data',
                 step: 'final-confirm',
               });
             }
@@ -1322,7 +1500,7 @@ export default function App() {
         />
       )}
 
-      {/* Step 3: Final Irreversible Confirmation (Delete Customer after Authentication) */}
+      {/* Step 3: Final Irreversible Confirmation (Delete Customer / Erase Store after Authentication) */}
       {protectedWorkflow?.step === 'final-confirm' &&
         protectedWorkflow.action === 'delete-customer' && (
           <DeleteWarningModal
@@ -1343,7 +1521,26 @@ export default function App() {
           />
         )}
 
-      {/* App Login Protection Lock Screen (shown right after splash finishes) */}
+      {protectedWorkflow?.step === 'final-confirm' &&
+        protectedWorkflow.action === 'clear-all-data' && (
+          <DeleteWarningModal
+            title="Final Confirmation: Erase All Store Data?"
+            warningMessage="Authentication verified. Confirm permanent erasure of all products, customers, Khata records, and bills from this device. Download a JSON backup first if you need a copy."
+            confirmLabel="Erase Everything"
+            requireAck
+            onCancel={() => {
+              authProofRef.current = null;
+              setProtectedWorkflow(null);
+            }}
+            onConfirm={() => {
+              const nonce = authProofRef.current?.nonce || '';
+              setProtectedWorkflow(null);
+              executeAuthorizedClearAllData(nonce);
+            }}
+          />
+        )}
+
+      {/* App Login Protection Lock Screen (shown right after splash finishes & on background resume) */}
       {!showSplash && isAppLocked && securityConfigured && (
         <AuthGateModal
           mode="app-lock"

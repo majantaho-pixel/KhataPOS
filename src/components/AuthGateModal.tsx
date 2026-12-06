@@ -9,7 +9,7 @@ import {
   getLockoutRemainingSeconds,
   hashSecretValue,
   isValidPinFormat,
-  verifySecretHash,
+  verifySecretHashWithMigration,
 } from '../utils/security';
 
 interface AuthGateModalProps {
@@ -108,9 +108,12 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     setBusy(true);
     setErrorMsg('');
     try {
-      const matched = await verifySecretHash(pinInput, security.pinHash);
-      if (matched) {
-        onUpdateSecurity(clearFailedSecurityState(security));
+      const check = await verifySecretHashWithMigration(pinInput, security.pinHash);
+      if (check.valid) {
+        onUpdateSecurity({
+          ...clearFailedSecurityState(security),
+          ...(check.migratedHash ? { pinHash: check.migratedHash } : {}),
+        });
         setPinInput('');
         onVerified();
       } else {
@@ -148,8 +151,8 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     setErrorMsg('');
     try {
       const normalizedKey = recoveryInput.trim().toUpperCase();
-      const matched = await verifySecretHash(normalizedKey, security.recoveryCodeHash);
-      if (!matched) {
+      const recCheck = await verifySecretHashWithMigration(normalizedKey, security.recoveryCodeHash);
+      if (!recCheck.valid) {
         setErrorMsg('Invalid Owner Recovery Key.');
         return;
       }

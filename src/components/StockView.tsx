@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Search, Plus, X, Trash2, ChevronDown, ChevronUp, Package } from 'lucide-react';
 import { Product, ProductType } from '../types';
 import { formatWeight } from '../data/defaultData';
+import { roundCurrency, roundWeightKg } from '../utils/ledgerAccounting';
 import { DeleteWarningModal } from './DeleteWarningModal';
 
 interface StockViewProps {
@@ -64,26 +65,41 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const price = parseFloat(formPrice) || 0;
-    const costPrice = formCostPrice.trim() === '' ? 0 : parseFloat(formCostPrice);
-    const stock = parseFloat(formStock) || 0;
-    const lowLimit = parseFloat(formLowLimit) || 5;
-    if (!formName.trim() || price <= 0) {
-      onNotify('Enter a valid product name and selling rate');
+    const rawPrice = Number(formPrice);
+    const rawCost = formCostPrice.trim() === '' ? 0 : Number(formCostPrice);
+    const rawStock = formStock.trim() === '' ? 0 : Number(formStock);
+    const rawLowLimit = formLowLimit.trim() === '' ? 5 : Number(formLowLimit);
+
+    if (!formName.trim() || !Number.isFinite(rawPrice) || rawPrice <= 0) {
+      onNotify('Enter a valid product name and positive selling rate');
       return;
     }
-    if (Number.isNaN(costPrice) || costPrice < 0) {
-      onNotify('Enter a valid cost price');
+    if (!Number.isFinite(rawCost) || rawCost < 0) {
+      onNotify('Enter a valid non-negative cost price');
       return;
     }
+    if (!Number.isFinite(rawStock) || rawStock < 0) {
+      onNotify('Stock cannot be negative');
+      return;
+    }
+    if (!Number.isFinite(rawLowLimit) || rawLowLimit < 0) {
+      onNotify('Low stock alert limit cannot be negative');
+      return;
+    }
+
+    const price = roundCurrency(rawPrice);
+    const costPrice = roundCurrency(rawCost);
+    const stock = formType === 'loose' ? roundWeightKg(rawStock) : Math.round(rawStock);
+    const lowLimit = formType === 'loose' ? roundWeightKg(rawLowLimit) : Math.round(rawLowLimit);
+
     onSaveProduct(
       {
         name: formName.trim(),
         type: formType,
         price,
         costPrice,
-        stock: Math.max(0, stock),
-        lowLimit: Math.max(0, lowLimit),
+        stock,
+        lowLimit,
       },
       editingProduct && editingProduct !== 'new' ? editingProduct.id : undefined
     );

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Scale, Banknote } from 'lucide-react';
 import { Product } from '../types';
 import { formatWeight } from '../data/defaultData';
+import { roundCurrency, roundWeightKg } from '../utils/ledgerAccounting';
 
 interface LooseCalculatorModalProps {
   product: Product;
@@ -21,34 +22,35 @@ export const LooseCalculatorModal: React.FC<LooseCalculatorModalProps> = ({
   const [weightVal, setWeightVal] = useState<string>('1');
   const [amountVal, setAmountVal] = useState<string>('200');
 
-  const parsedWeight = parseFloat(weightVal) || 0;
-  const parsedAmount = parseFloat(amountVal) || 0;
+  const rawWeight = Number(weightVal);
+  const rawAmount = Number(amountVal);
+  const parsedWeight = Number.isFinite(rawWeight) && rawWeight > 0 ? rawWeight : 0;
+  const parsedAmount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : 0;
 
-  const calcKg =
+  const grams =
     mode === 'weight'
-      ? weightUnit === 'g'
-        ? parsedWeight / 1000
-        : parsedWeight
+      ? Math.round(weightUnit === 'g' ? parsedWeight : parsedWeight * 1000)
       : product.price > 0
-        ? parsedAmount / product.price
+        ? Math.round((parsedAmount / product.price) * 1000)
         : 0;
 
+  const calcKg = roundWeightKg(grams / 1000);
   const calcRs =
     mode === 'weight'
-      ? Math.round(calcKg * product.price)
-      : Math.round(parsedAmount);
+      ? roundCurrency((grams * product.price) / 1000)
+      : roundCurrency(parsedAmount);
 
   const handleConfirm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (calcKg <= 0 || calcRs <= 0) {
-      onNotify('Enter a valid weight or amount');
+    if (!Number.isFinite(calcKg) || !Number.isFinite(calcRs) || calcKg <= 0 || calcRs <= 0) {
+      onNotify('Enter a valid positive weight or amount');
       return;
     }
-    if (calcKg > product.stock) {
+    if (calcKg > roundWeightKg(product.stock)) {
       onNotify(`Only ${formatWeight(product.stock)} available in stock`);
       return;
     }
-    onAdd(Number(calcKg.toFixed(3)), calcRs);
+    onAdd(calcKg, calcRs);
   };
 
   return (
