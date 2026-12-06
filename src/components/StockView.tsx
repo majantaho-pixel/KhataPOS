@@ -1,0 +1,385 @@
+import React, { useState } from 'react';
+import { Search, Plus, X, Trash2 } from 'lucide-react';
+import { Product, ProductType } from '../types';
+import { formatWeight } from '../data/defaultData';
+
+interface StockViewProps {
+  products: Product[];
+  onSaveProduct: (product: Omit<Product, 'id'>, existingId?: string) => void;
+  onDeleteProduct: (productId: string) => void;
+  onNotify: (msg: string) => void;
+}
+
+type StockFilter = 'all' | 'low' | 'loose' | 'packed';
+
+export const StockView: React.FC<StockViewProps> = ({
+  products,
+  onSaveProduct,
+  onDeleteProduct,
+  onNotify,
+}) => {
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<StockFilter>('all');
+  const [editingProduct, setEditingProduct] = useState<Product | 'new' | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const [formName, setFormName] = useState('');
+  const [formType, setFormType] = useState<ProductType>('loose');
+  const [formPrice, setFormPrice] = useState('');
+  const [formCostPrice, setFormCostPrice] = useState('');
+  const [formStock, setFormStock] = useState('');
+  const [formLowLimit, setFormLowLimit] = useState('5');
+
+  const lowCount = products.filter((p) => p.stock <= p.lowLimit).length;
+
+  const filtered = products.filter((p) => {
+    const matchesFilter =
+      filter === 'all' ||
+      (filter === 'low' ? p.stock <= p.lowLimit : p.type === filter);
+    const matchesSearch = p.name.toLowerCase().includes(search.toLowerCase());
+    return matchesFilter && matchesSearch;
+  });
+
+  const openModal = (p: Product | 'new') => {
+    setEditingProduct(p);
+    setConfirmDelete(false);
+    if (p === 'new') {
+      setFormName('');
+      setFormType('loose');
+      setFormPrice('');
+      setFormCostPrice('');
+      setFormStock('');
+      setFormLowLimit('5');
+    } else {
+      setFormName(p.name);
+      setFormType(p.type);
+      setFormPrice(String(p.price));
+      setFormCostPrice(String(p.costPrice ?? Math.round(p.price * 0.88)));
+      setFormStock(String(p.stock));
+      setFormLowLimit(String(p.lowLimit));
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const price = parseFloat(formPrice) || 0;
+    const costPrice = parseFloat(formCostPrice);
+    const stock = parseFloat(formStock) || 0;
+    const lowLimit = parseFloat(formLowLimit) || 5;
+    if (!formName.trim() || price <= 0) {
+      onNotify('Enter a valid product name and selling rate');
+      return;
+    }
+    if (Number.isNaN(costPrice) || costPrice < 0) {
+      onNotify('Enter a valid cost price');
+      return;
+    }
+    onSaveProduct(
+      {
+        name: formName.trim(),
+        type: formType,
+        price,
+        costPrice,
+        stock: Math.max(0, stock),
+        lowLimit: Math.max(0, lowLimit),
+      },
+      editingProduct && editingProduct !== 'new' ? editingProduct.id : undefined
+    );
+    setEditingProduct(null);
+  };
+
+  const parsedSell = parseFloat(formPrice) || 0;
+  const parsedCost = parseFloat(formCostPrice) || 0;
+  const unitProfit = parsedSell - parsedCost;
+  const unitMarginPct = parsedSell > 0 ? (unitProfit / parsedSell) * 100 : 0;
+  const unitLabel = formType === 'loose' ? 'KG' : 'Item';
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900">Inventory ({products.length})</h2>
+          <p className="text-xs text-slate-500">Tap any item to edit rates, cost, stock, or delete</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => openModal('new')}
+          className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Add Item</span>
+        </button>
+      </div>
+
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search inventory..."
+          className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+        />
+      </div>
+
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {(
+          [
+            { id: 'all', label: 'All' },
+            { id: 'low', label: `Low Stock (${lowCount})` },
+            { id: 'loose', label: 'Loose / KG' },
+            { id: 'packed', label: 'Packed / Item' },
+          ] as { id: StockFilter; label: string }[]
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setFilter(tab.id)}
+            className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+              filter === tab.id
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {filtered.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
+          No inventory items match this filter.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {filtered.map((p) => {
+            const isLoose = p.type === 'loose';
+            const isLow = p.stock <= p.lowLimit;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => openModal(p)}
+                className="w-full text-left bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 flex items-center justify-between gap-3 transition-all active:scale-[0.99]"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-500 tabular-nums">
+                    {isLoose ? 'Per KG' : 'Per Item'} <span aria-hidden="true">·</span> Sale Rs.{' '}
+                    {p.price}
+                    <span aria-hidden="true"> · </span>Cost Rs. {p.costPrice}
+                  </div>
+                  <div className="font-bold text-slate-900 truncate mt-0.5">{p.name}</div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div
+                    className={`text-sm font-bold tabular-nums ${
+                      isLow ? 'text-rose-600' : 'text-slate-900'
+                    }`}
+                  >
+                    {isLoose ? formatWeight(p.stock) : `${p.stock} pcs`}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {isLow ? 'Low stock' : 'Tap to edit'}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {editingProduct && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/50 backdrop-blur-xs"
+          onClick={() => setEditingProduct(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-2xl max-h-[92dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-bold text-slate-900">
+                {editingProduct === 'new' ? 'Add New Product' : 'Edit Product'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                aria-label="Close"
+                className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-3.5">
+              <div>
+                <label htmlFor="prod-name" className="block text-xs font-semibold text-slate-600 mb-1">
+                  Product Name
+                </label>
+                <input
+                  id="prod-name"
+                  type="text"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="e.g. Daal Masoor"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              <div>
+                <span className="block text-xs font-semibold text-slate-600 mb-1">
+                  Pricing Unit
+                </span>
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setFormType('loose')}
+                    className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all ${
+                      formType === 'loose'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Per KG (Loose)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormType('packed')}
+                    className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all ${
+                      formType === 'packed'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Per Item (Packed)
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="prod-price" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Selling Rate (Rs. / {unitLabel})
+                  </label>
+                  <input
+                    id="prod-price"
+                    type="number"
+                    step="any"
+                    value={formPrice}
+                    onChange={(e) => setFormPrice(e.target.value)}
+                    placeholder="160"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="prod-cost" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Cost Price (Rs. / {unitLabel})
+                  </label>
+                  <input
+                    id="prod-cost"
+                    type="number"
+                    step="any"
+                    value={formCostPrice}
+                    onChange={(e) => setFormCostPrice(e.target.value)}
+                    placeholder="140"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              </div>
+
+              {parsedSell > 0 && (
+                <div className="flex items-center justify-between px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                  <span className="text-slate-600 font-medium">
+                    Estimated Profit per {unitLabel}
+                  </span>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      unitProfit >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                    }`}
+                  >
+                    Rs. {unitProfit.toFixed(0)} ({unitMarginPct.toFixed(1)}%)
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="prod-stock" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Current Stock ({formType === 'loose' ? 'KG' : 'Pcs'})
+                  </label>
+                  <input
+                    id="prod-stock"
+                    type="number"
+                    step="any"
+                    value={formStock}
+                    onChange={(e) => setFormStock(e.target.value)}
+                    placeholder="25"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="prod-low" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Low Alert ({formType === 'loose' ? 'KG' : 'Pcs'})
+                  </label>
+                  <input
+                    id="prod-low"
+                    type="number"
+                    step="any"
+                    value={formLowLimit}
+                    onChange={(e) => setFormLowLimit(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm tabular-nums border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm rounded-xl transition-colors"
+              >
+                {editingProduct === 'new' ? 'Save New Item' : 'Update Item'}
+              </button>
+
+              {editingProduct !== 'new' && (
+                <div className="pt-2 border-t border-slate-100">
+                  {!confirmDelete ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      className="w-full min-h-[44px] text-rose-600 bg-rose-50 hover:bg-rose-100 font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete Product</span>
+                    </button>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteProduct(editingProduct.id);
+                          setEditingProduct(null);
+                        }}
+                        className="min-h-[44px] bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm rounded-xl"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm rounded-xl"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
