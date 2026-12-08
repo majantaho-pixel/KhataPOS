@@ -1,4 +1,4 @@
-import { KiranaAppState } from '../types.ts';
+import type { KiranaAppState } from '../types.ts';
 import { computeLedgerAccounting, roundCurrency, roundWeightKg } from '../utils/ledgerAccounting.ts';
 
 export const STORAGE_KEY = 'khatapos_live_v2';
@@ -29,8 +29,10 @@ export function createEmptyStoreState(): KiranaAppState {
       lockoutUntil: 0,
     },
     products: [],
+    deletedProductIds: [],
     customers: [],
     bills: [],
+    account: null,
     pendingSync: 0,
     lastSync: new Date().toISOString(),
   };
@@ -200,9 +202,36 @@ export function normalizeKiranaState(
 
   const rawSec = raw.security && typeof raw.security === 'object' ? raw.security : {};
 
+  const deletedProductIds = Array.isArray(raw.deletedProductIds)
+    ? Array.from(
+        new Set(
+          raw.deletedProductIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+        )
+      )
+    : [];
+
+  const rawAccount = raw.account && typeof raw.account === 'object' ? raw.account : null;
+  const account =
+    rawAccount &&
+    typeof rawAccount.accountId === 'string' &&
+    typeof rawAccount.phone === 'string' &&
+    typeof rawAccount.deviceId === 'string'
+      ? {
+          accountId: rawAccount.accountId,
+          phone: rawAccount.phone,
+          ownerName: typeof rawAccount.ownerName === 'string' ? rawAccount.ownerName : '',
+          deviceId: rawAccount.deviceId,
+          deviceName: typeof rawAccount.deviceName === 'string' ? rawAccount.deviceName : 'Owner Device',
+          linkedAt: typeof rawAccount.linkedAt === 'string' ? rawAccount.linkedAt : new Date().toISOString(),
+        }
+      : null;
+
   return {
     storeId: typeof raw.storeId === 'string' ? raw.storeId : undefined,
     syncSecret: typeof raw.syncSecret === 'string' ? raw.syncSecret : undefined,
+    account,
     shopName: typeof raw.shopName === 'string' ? raw.shopName : '',
     sharingPreference: raw.sharingPreference === 'sms' ? 'sms' : 'whatsapp',
     customShareTemplate:
@@ -224,6 +253,7 @@ export function normalizeKiranaState(
       lockoutUntil: typeof rawSec.lockoutUntil === 'number' ? rawSec.lockoutUntil : 0,
     },
     products,
+    deletedProductIds,
     customers,
     bills,
     pendingSync: typeof raw.pendingSync === 'number' && raw.pendingSync >= 0 ? raw.pendingSync : 0,

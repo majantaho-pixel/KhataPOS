@@ -231,31 +231,60 @@ export async function compressUploadedImageFile(file: File): Promise<CompressedU
     image.src = rawDataUrl;
   });
 
-  const maxEdge = 1400;
+  let maxEdge = 1400;
   const origW = Math.max(1, img.naturalWidth || img.width);
   const origH = Math.max(1, img.naturalHeight || img.height);
-  const scale = Math.min(1, maxEdge / Math.max(origW, origH));
-  const targetW = Math.max(1, Math.round(origW * scale));
-  const targetH = Math.max(1, Math.round(origH * scale));
 
-  const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Canvas image processing is unavailable');
+  const renderAtScale = (edge: number, quality: number) => {
+    const scale = Math.min(1, edge / Math.max(origW, origH));
+    const targetW = Math.max(1, Math.round(origW * scale));
+    const targetH = Math.max(1, Math.round(origH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas image processing is unavailable');
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    // Explicitly release bitmap backing memory on Android WebView
+    canvas.width = 0;
+    canvas.height = 0;
+    return { dataUrl, targetW, targetH };
+  };
+
+  let attempt = renderAtScale(maxEdge, 0.84);
+  const qualities = [0.72, 0.6];
+  for (const q of qualities) {
+    if (attempt.dataUrl.length <= 2_800_000) break;
+    attempt = renderAtScale(1080, q);
   }
 
-  // White background flattens transparent PNGs cleanly before JPEG compression
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, targetW, targetH);
-  ctx.drawImage(img, 0, 0, targetW, targetH);
-
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
   return {
-    dataUrl,
+    dataUrl: attempt.dataUrl,
     mimeType: 'image/jpeg',
-    width: targetW,
-    height: targetH,
+    width: attempt.targetW,
+    height: attempt.targetH,
   };
 }
+
+export async function saveRestoredAttachmentsBatch(
+  attachments: LedgerAttachment[]
+): Promise<Record<string, LedgerAttachment>> {
+  const resultMap: Record<string, LedgerAttachment> = {};
+  if (!Array.isArray(attachments) || attachments.length === 0) return resultMap;
+
+  for (const att of attachments) {
+    if (!att || !att.id || !att.customerId || !att.transactionId) continue;
+    const res = await saveAttachmentNonOverwriting({
+      ...att,
+      syncStatus: 'synced',
+    });
+    resultMap[res.attachment.id] = res.attachment;
+  }
+  return resultMap;
+}
+

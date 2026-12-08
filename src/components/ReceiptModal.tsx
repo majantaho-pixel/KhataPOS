@@ -29,18 +29,25 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   onNotify,
 }) => {
   const [busyAction, setBusyAction] = useState<'share' | 'pdf' | 'print' | null>(null);
+  const [renderNonce, setRenderNonce] = useState(0);
   const displayShop = shopName.trim() || 'KhataPOS';
   const customerAcc = customer ? computeCustomerAccounting(customer) : null;
 
-  const artifact = useMemo(
-    () =>
-      generateReceiptCanvasData({
+  const { artifact, renderError } = useMemo(() => {
+    try {
+      const data = generateReceiptCanvasData({
         shopName,
         bill,
         customer,
-      }),
-    [shopName, bill, customer]
-  );
+      });
+      return { artifact: data, renderError: null as string | null };
+    } catch (err) {
+      return {
+        artifact: null,
+        renderError: err instanceof Error ? err.message : 'Unable to generate receipt image',
+      };
+    }
+  }, [shopName, bill, customer, renderNonce]);
 
   const waLines = [
     `*${displayShop}*`,
@@ -64,6 +71,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   const waUrl = `https://wa.me/${waPhone}?text=${encodeURIComponent(waLines)}`;
 
   const handleShareImage = async () => {
+    if (!artifact) {
+      onNotify?.('Receipt image not ready — tap Retry Render first');
+      return;
+    }
     setBusyAction('share');
     try {
       const result = await shareImageOrPdfArtifact({
@@ -86,6 +97,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   };
 
   const handleSaveOrSharePdf = async () => {
+    if (!artifact) {
+      onNotify?.('Receipt image not ready — tap Retry Render first');
+      return;
+    }
     setBusyAction('pdf');
     try {
       const pdfBlob = createReceiptPdfBlob(artifact);
@@ -108,6 +123,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   };
 
   const handlePrint = async () => {
+    if (!artifact) {
+      window.print();
+      return;
+    }
     setBusyAction('print');
     try {
       await printReceiptArtifact({
@@ -156,17 +175,32 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
         {/* Unified Digital Receipt Image (identical visual drives Preview, WhatsApp Share, PDF & Print) */}
         <div className="mb-4 rounded-xl overflow-hidden border border-slate-200 bg-slate-50 print-only-receipt">
-          <img
-            src={artifact.dataUrl}
-            alt={`Digital receipt for bill ${bill.id}`}
-            className="w-full h-auto block print-receipt-image"
-          />
+          {artifact ? (
+            <img
+              src={artifact.dataUrl}
+              alt={`Digital receipt for bill ${bill.id}`}
+              className="w-full h-auto block print-receipt-image"
+            />
+          ) : (
+            <div className="p-6 text-center space-y-3">
+              <p className="text-xs font-semibold text-rose-700">
+                {renderError || 'Receipt rendering encountered an error.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setRenderNonce((n) => n + 1)}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold"
+              >
+                Retry Render
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="space-y-2.5 no-print">
           <button
             type="button"
-            disabled={busyAction !== null}
+            disabled={busyAction !== null || !artifact}
             onClick={() => void handleShareImage()}
             className="w-full min-h-[48px] bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-60 text-white font-bold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors shadow-xs"
           >

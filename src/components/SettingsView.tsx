@@ -20,6 +20,12 @@ import {
   Globe,
   Link2,
   Calculator,
+  Smartphone,
+  LogOut,
+  KeyRound,
+  HardDriveDownload,
+  UserCheck,
+  Laptop,
 } from 'lucide-react';
 import {
   AppDensity,
@@ -27,6 +33,8 @@ import {
   Bill,
   Customer,
   KiranaAppState,
+  OwnerAccountProfile,
+  OwnerDeviceInfo,
   Product,
   SecuritySettings,
   SettingsSubScreen,
@@ -59,6 +67,9 @@ interface SettingsViewProps {
   lastSync: string;
   offline: boolean;
   isSyncing: boolean;
+  storeId?: string;
+  account?: OwnerAccountProfile | null;
+  devices?: OwnerDeviceInfo[];
   onUpdateShopName: (name: string) => void;
   onUpdateSharingPreference: (pref: SharingPreference) => void;
   onUpdateCustomShareTemplate: (template: string) => void;
@@ -70,6 +81,14 @@ interface SettingsViewProps {
   onLockNow: () => void;
   onReplaySplash: () => void;
   onSyncNow: () => void;
+  onPullCloudRestore: () => Promise<void>;
+  onOpenAccountAuth: (mode: 'register' | 'login' | 'recover') => void;
+  onRefreshDevices: () => Promise<void>;
+  onRevokeDevice: (deviceId: string) => Promise<void>;
+  onRotateRecoveryKey: () => Promise<string | null>;
+  onCreateCloudSnapshot: () => Promise<void>;
+  onLogoutDevice: () => Promise<void>;
+  onRequestDeleteAccount: () => void;
   onDownloadBackup: () => void;
   onRestoreBackup: (parsed: KiranaAppState) => void;
   onRequestClearAllData: () => void;
@@ -95,6 +114,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   lastSync,
   offline,
   isSyncing,
+  storeId,
+  account,
+  devices = [],
   onUpdateShopName,
   onUpdateSharingPreference,
   onUpdateCustomShareTemplate,
@@ -106,6 +128,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLockNow,
   onReplaySplash,
   onSyncNow,
+  onPullCloudRestore,
+  onOpenAccountAuth,
+  onRefreshDevices,
+  onRevokeDevice,
+  onRotateRecoveryKey,
+  onCreateCloudSnapshot,
+  onLogoutDevice,
+  onRequestDeleteAccount,
   onDownloadBackup,
   onRestoreBackup,
   onRequestClearAllData,
@@ -118,6 +148,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [serverUrlInput, setServerUrlInput] = useState(cloudServerUrl || '');
   const [showStoreDanger, setShowStoreDanger] = useState(false);
+  const [rotatedKeyBanner, setRotatedKeyBanner] = useState<string | null>(null);
+  const [accountBusy, setAccountBusy] = useState(false);
   const [pendingRestoreState, setPendingRestoreState] = useState<KiranaAppState | null>(null);
   const restoreFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -274,6 +306,185 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {subScreen === 'backup' && (
         <div className="space-y-5">
+          {/* Cloud Phone Account & Multi-Device Recovery */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  {account ? <UserCheck className="w-5 h-5" /> : <Smartphone className="w-5 h-5" />}
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {account ? 'Cloud Account Linked' : 'Phone Account & Multi-Device Sync'}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {account
+                      ? `${account.phone} · Account ID: ${account.accountId}`
+                      : 'Register your mobile number to restore all products, Khata & receipts after reinstalling or signing in on another device.'}
+                  </p>
+                </div>
+              </div>
+              {account && (
+                <button
+                  type="button"
+                  onClick={() => void onLogoutDevice()}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out Device</span>
+                </button>
+              )}
+            </div>
+
+            {!account ? (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  disabled={offline}
+                  onClick={() => onOpenAccountAuth('register')}
+                  className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                >
+                  <Smartphone className="w-4 h-4" />
+                  <span>Register Phone Number</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={offline}
+                  onClick={() => onOpenAccountAuth('login')}
+                  className="min-h-[44px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                >
+                  <HardDriveDownload className="w-4 h-4" />
+                  <span>Sign In / Restore Data</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={offline}
+                  onClick={() => onOpenAccountAuth('recover')}
+                  className="min-h-[44px] px-4 py-2 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  <span>Recover With Key</span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                {rotatedKeyBanner && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                    <div className="font-bold">New Account Recovery Key Generated (Save Safely):</div>
+                    <div className="font-mono font-extrabold text-sm select-all">{rotatedKeyBanner}</div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={offline || accountBusy}
+                    onClick={async () => {
+                      setAccountBusy(true);
+                      try {
+                        await onPullCloudRestore();
+                      } finally {
+                        setAccountBusy(false);
+                      }
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                  >
+                    <HardDriveDownload className="w-4 h-4" />
+                    <span>Pull Cloud Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={offline || accountBusy}
+                    onClick={async () => {
+                      setAccountBusy(true);
+                      try {
+                        const key = await onRotateRecoveryKey();
+                        if (key) setRotatedKeyBanner(key);
+                      } finally {
+                        setAccountBusy(false);
+                      }
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>New Recovery Key</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={offline || accountBusy}
+                    onClick={async () => {
+                      setAccountBusy(true);
+                      try {
+                        await onCreateCloudSnapshot();
+                      } finally {
+                        setAccountBusy(false);
+                      }
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs font-bold rounded-xl flex items-center justify-center gap-2"
+                  >
+                    <Cloud className="w-4 h-4" />
+                    <span>Cloud Snapshot</span>
+                  </button>
+                </div>
+
+                {/* Connected Devices */}
+                <div className="pt-2 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">
+                      Connected Devices ({devices.filter((d) => !d.revokedAt).length})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={offline}
+                      onClick={() => void onRefreshDevices()}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                    >
+                      Refresh Devices
+                    </button>
+                  </div>
+                  {devices.length === 0 ? (
+                    <div className="text-xs text-slate-500 p-2.5 bg-slate-50 rounded-xl border border-slate-200">
+                      Current device: {account.deviceName || 'Owner Device'}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {devices
+                        .filter((d) => !d.revokedAt)
+                        .map((dev) => (
+                          <div
+                            key={dev.deviceId}
+                            className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Laptop className="w-4 h-4 text-slate-500 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 truncate">
+                                  {dev.deviceName} {dev.current ? '(This Device)' : ''}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  Last active: {formatDate(dev.lastSeenAt)}
+                                </div>
+                              </div>
+                            </div>
+                            {!dev.current && (
+                              <button
+                                type="button"
+                                disabled={offline}
+                                onClick={() => void onRevokeDevice(dev.deviceId)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[11px] shrink-0"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
             <div>
               <h3 className="text-base font-bold text-slate-900">
@@ -303,6 +514,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                 </div>
               </div>
+
+              {storeId && (
+                <div className="mt-2 text-[11px] text-slate-500 font-mono">
+                  Store ID: {storeId}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-4">
                 <button
@@ -391,21 +608,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
 
               {showStoreDanger && (
-                <div className="mt-2 p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs text-rose-900">
-                    Permanently erase all products, customers, Khata records, and bills from this device. PIN or Biometric verification is required.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowStoreDanger(false);
-                      onRequestClearAllData();
-                    }}
-                    className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Erase All Data...</span>
-                  </button>
+                <div className="mt-2 space-y-2.5">
+                  <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-xs text-rose-900">
+                      Permanently erase all products, customers, Khata records, and bills from this device. PIN or Biometric verification is required.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowStoreDanger(false);
+                        onRequestClearAllData();
+                      }}
+                      className="min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Erase Local Data...</span>
+                    </button>
+                  </div>
+
+                  {account && (
+                    <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                      <p className="text-xs text-rose-900">
+                        Permanently delete your Cloud Account ({account.phone}), all synced cloud backups, shared customer links, and all local store records.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowStoreDanger(false);
+                          onRequestDeleteAccount();
+                        }}
+                        className="min-h-[40px] px-4 py-2 bg-rose-800 hover:bg-rose-900 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Cloud Account...</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

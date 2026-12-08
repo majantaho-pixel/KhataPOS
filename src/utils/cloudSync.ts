@@ -1,4 +1,13 @@
-import type { KiranaAppState, LedgerAttachment } from '../types.ts';
+import type {
+  Bill,
+  Customer,
+  KiranaAppState,
+  LedgerAttachment,
+  OwnerAccountProfile,
+  OwnerDeviceInfo,
+  Product,
+  SharingPreference,
+} from '../types.ts';
 
 export function isNativeCapacitorApp(): boolean {
   if (typeof window === 'undefined') return false;
@@ -45,7 +54,11 @@ export function resolveApiBaseUrl(customServerUrl?: string): string {
 
   if (typeof window !== 'undefined' && !isNativeCapacitorApp()) {
     const origin = window.location.origin;
-    if (origin.startsWith('https://') || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
+    if (
+      origin.startsWith('https://') ||
+      origin.startsWith('http://localhost') ||
+      origin.startsWith('http://127.0.0.1')
+    ) {
       return '';
     }
   }
@@ -77,6 +90,32 @@ export interface CloudSyncResponse {
   deduplicated?: boolean;
 }
 
+export interface CloudRestorePayload {
+  storeId: string;
+  shopName: string;
+  sharingPreference: SharingPreference;
+  customShareTemplate: string;
+  lastSync: string;
+  products: Product[];
+  deletedProductIds: string[];
+  bills: Bill[];
+  customers: Customer[];
+  activeTokens: Record<string, string>;
+  attachments: LedgerAttachment[];
+  account: Omit<OwnerAccountProfile, 'deviceId' | 'deviceName'> | null;
+}
+
+export interface AuthSessionResponse {
+  ok: boolean;
+  storeId: string;
+  syncSecret: string;
+  deviceId: string;
+  deviceName: string;
+  account: OwnerAccountProfile;
+  recoveryKey?: string;
+  restore: CloudRestorePayload;
+}
+
 export function generateSyncIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `sync_${crypto.randomUUID()}`;
@@ -104,6 +143,7 @@ export async function syncStoreToCloud(state: KiranaAppState): Promise<CloudSync
       sharingPreference: state.sharingPreference || 'whatsapp',
       customShareTemplate: state.customShareTemplate || '',
       products: state.products,
+      deletedProductIds: state.deletedProductIds || [],
       bills: state.bills,
       customers: state.customers,
       idempotencyKey,
@@ -118,11 +158,256 @@ export async function syncStoreToCloud(state: KiranaAppState): Promise<CloudSync
   return res.json();
 }
 
+export async function fetchCloudConfig(
+  cloudServerUrl?: string
+): Promise<{ publicAppUrl: string; smsConfigured: boolean }> {
+  const url = buildApiUrl('/api/config', cloudServerUrl);
+  const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Unable to read server configuration (${res.status})`);
+  }
+  const body = await res.json();
+  return {
+    publicAppUrl: String(body.publicAppUrl || ''),
+    smsConfigured: Boolean(body.smsConfigured),
+  };
+}
+
+export async function requestPhoneOtp(
+  cloudServerUrl: string | undefined,
+  phone: string,
+  purpose: 'register' | 'login' | 'recover'
+): Promise<{
+  ok: boolean;
+  challengeId: string;
+  phoneE164: string;
+  expiresAt: string;
+  delivery: 'twilio' | 'webhook';
+}> {
+  const url = buildApiUrl('/api/auth/request-otp', cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone, purpose }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Unable to send OTP (${res.status})`);
+  }
+  return body;
+}
+
+export async function verifyPhoneOtpAndAuth(
+  cloudServerUrl: string | undefined,
+  params: {
+    phone: string;
+    challengeId: string;
+    otp: string;
+    purpose: 'register' | 'login' | 'recover';
+    deviceName?: string;
+    ownerName?: string;
+    existingStoreId?: string;
+    existingSyncSecret?: string;
+  }
+): Promise<AuthSessionResponse> {
+  const url = buildApiUrl('/api/auth/verify-otp', cloudServerUrl);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.existingStoreId && params.existingSyncSecret) {
+    headers['X-Store-Id'] = params.existingStoreId;
+    headers['Authorization'] = `Bearer ${params.existingSyncSecret}`;
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `OTP verification failed (${res.status})`);
+  }
+  return body;
+}
+
+export async function recoverAccountWithKeyRemote(
+  cloudServerUrl: string | undefined,
+  params: {
+    phone: string;
+    recoveryKey: string;
+    deviceName?: string;
+  }
+): Promise<AuthSessionResponse> {
+  const url = buildApiUrl('/api/auth/recover-key', cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Account recovery failed (${res.status})`);
+  }
+  return body;
+}
+
+export async function fetchFullStoreRestore(
+  state: KiranaAppState
+): Promise<CloudRestorePayload> {
+  if (!state.storeId || !state.syncSecret) {
+    throw new Error('Sign in or sync store first before restoring cloud data');
+  }
+  const url = buildApiUrl('/api/store/restore', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.restore) {
+    throw new Error(body.error || `Unable to restore cloud store (${res.status})`);
+  }
+  return body.restore;
+}
+
+export async function listStoreDevicesRemote(
+  state: KiranaAppState
+): Promise<OwnerDeviceInfo[]> {
+  if (!state.storeId || !state.syncSecret) return [];
+  const url = buildApiUrl('/api/auth/devices', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  if (!res.ok) return [];
+  const body = await res.json().catch(() => ({}));
+  return Array.isArray(body.devices) ? body.devices : [];
+}
+
+export async function revokeStoreDeviceRemote(
+  state: KiranaAppState,
+  deviceId: string
+): Promise<OwnerDeviceInfo[]> {
+  if (!state.storeId || !state.syncSecret) {
+    throw new Error('Store session missing');
+  }
+  const url = buildApiUrl(
+    `/api/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
+    state.cloudServerUrl
+  );
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Unable to revoke device (${res.status})`);
+  }
+  return Array.isArray(body.devices) ? body.devices : [];
+}
+
+export async function logoutCurrentDeviceRemote(state: KiranaAppState): Promise<void> {
+  if (!state.storeId || !state.syncSecret) return;
+  const url = buildApiUrl('/api/auth/logout', state.cloudServerUrl);
+  await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  }).catch(() => undefined);
+}
+
+export async function rotateRecoveryKeyRemote(state: KiranaAppState): Promise<string> {
+  if (!state.storeId || !state.syncSecret) {
+    throw new Error('Store authentication required');
+  }
+  const url = buildApiUrl('/api/auth/rotate-recovery-key', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.recoveryKey) {
+    throw new Error(body.error || `Unable to rotate recovery key (${res.status})`);
+  }
+  return body.recoveryKey;
+}
+
+export async function deleteAccountRemote(state: KiranaAppState): Promise<void> {
+  if (!state.storeId || !state.syncSecret) return;
+  const url = buildApiUrl('/api/account', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: {
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  if (!res.ok && res.status !== 404) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `Unable to delete account (${res.status})`);
+  }
+}
+
+export async function createCloudSnapshotRemote(
+  state: KiranaAppState
+): Promise<{ fileName: string; sizeBytes: number; createdAt: string }> {
+  if (!state.storeId || !state.syncSecret) {
+    throw new Error('Sync your store online first before creating a cloud snapshot');
+  }
+  const url = buildApiUrl('/api/backup/snapshot', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.snapshot) {
+    throw new Error(body.error || `Snapshot backup failed (${res.status})`);
+  }
+  return body.snapshot;
+}
+
+export async function deleteProductRemote(
+  state: KiranaAppState,
+  productId: string
+): Promise<void> {
+  if (!state.storeId || !state.syncSecret) return;
+  const url = buildApiUrl(
+    `/api/products/${encodeURIComponent(productId)}/delete`,
+    state.cloudServerUrl
+  );
+  await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  }).catch(() => undefined);
+}
+
 export async function requestCustomerShareLink(
   state: KiranaAppState,
   customerId: string,
   regenerate = false
-): Promise<{ token: string; shareUrl: string; createdAt: string; expiresAt?: string }> {
+): Promise<{ token: string; shareUrl: string; createdAt: string; permanent?: boolean }> {
   if (!state.storeId || !state.syncSecret) {
     throw new Error('Store must be synced online before generating a customer link');
   }
@@ -266,4 +551,3 @@ export async function fetchAttachmentFromCloud(
   const body = (await res.json()) as { attachment?: LedgerAttachment };
   return body.attachment || null;
 }
-

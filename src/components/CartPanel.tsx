@@ -17,6 +17,7 @@ interface CartPanelProps {
   onClearCart: () => void;
   onOpenNewCustomer: () => void;
   onFinalizeBill: () => void;
+  isSubmittingBill?: boolean;
 }
 
 export const CartPanel: React.FC<CartPanelProps> = ({
@@ -33,6 +34,7 @@ export const CartPanel: React.FC<CartPanelProps> = ({
   onClearCart,
   onOpenNewCustomer,
   onFinalizeBill,
+  isSubmittingBill = false,
 }) => {
   const grandTotal = cart.reduce((sum, item) => sum + item.total, 0);
   const parsedPartial = Number(partialPaidInput || 0);
@@ -247,12 +249,14 @@ export const CartPanel: React.FC<CartPanelProps> = ({
 
       <button
         type="button"
-        disabled={partialExceedsTotal}
+        disabled={partialExceedsTotal || isSubmittingBill}
         onClick={onFinalizeBill}
         className="w-full min-h-[48px] bg-slate-900 hover:bg-slate-800 disabled:opacity-50 active:scale-[0.99] text-white font-bold text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-sm"
       >
         <ReceiptText className="w-4 h-4" />
-        <span>Save Bill &amp; Generate Receipt</span>
+        <span>
+          {isSubmittingBill ? 'Saving Bill & Receipt...' : 'Save Bill & Generate Receipt'}
+        </span>
       </button>
     </div>
   );

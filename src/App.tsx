@@ -23,6 +23,7 @@ import {
   KiranaAppState,
   LedgerAttachment,
   LedgerEntry,
+  OwnerDeviceInfo,
   PaymentMode,
   Product,
   SecuritySettings,
@@ -39,20 +40,31 @@ import {
 } from './data/defaultData';
 import {
   computeCustomerAccounting,
+  computeLedgerAccounting,
   roundCurrency,
   roundWeightKg,
 } from './utils/ledgerAccounting';
 import {
   clearCustomerKhataRemote,
+  createCloudSnapshotRemote,
+  deleteAccountRemote,
   deleteCustomerRemote,
+  deleteProductRemote,
   fetchAttachmentFromCloud,
+  fetchFullStoreRestore,
   generateSyncIdempotencyKey,
   isCloudReachableFromRuntime,
   isValidCloudServerUrl,
+  listStoreDevicesRemote,
+  logoutCurrentDeviceRemote,
   requestCustomerShareLink,
   revokeCustomerShareLink,
+  revokeStoreDeviceRemote,
+  rotateRecoveryKeyRemote,
   syncAttachmentsToCloud,
   syncStoreToCloud,
+  type AuthSessionResponse,
+  type CloudRestorePayload,
 } from './utils/cloudSync';
 import {
   clearAllAttachmentsStorage,
@@ -61,10 +73,12 @@ import {
   getAttachmentById,
   markAttachmentsSyncStatus,
   saveAttachmentNonOverwriting,
+  saveRestoredAttachmentsBatch,
   type CompressedUploadResult,
 } from './utils/attachmentStorage';
 import { generateReceiptCanvasData } from './utils/receiptGenerator';
 import { isBiometricPromptActive, isSecurityConfigured } from './utils/security';
+import { mirrorStoreSummaryToFirestore, testFirestoreConnection } from './lib/firebase';
 import { LooseCalculatorModal } from './components/LooseCalculatorModal';
 import { CartPanel } from './components/CartPanel';
 import { ReceiptModal } from './components/ReceiptModal';
@@ -74,6 +88,7 @@ import { StockView } from './components/StockView';
 import { RecordsView } from './components/RecordsView';
 import { SettingsView } from './components/SettingsView';
 import { AddCustomerModal } from './components/AddCustomerModal';
+import { AccountAuthModal, type AccountAuthMode } from './components/AccountAuthModal';
 import { AuthGateModal } from './components/AuthGateModal';
 import { DeleteWarningModal } from './components/DeleteWarningModal';
 import { PopupCalculatorModal } from './components/PopupCalculatorModal';
@@ -107,11 +122,12 @@ type ProtectedWorkflow =
   | { action: 'clear-khata'; customer: Customer; step: 'confirm' | 'auth' }
   | { action: 'delete-customer'; customer: Customer; step: 'confirm' | 'auth' | 'final-confirm' }
   | { action: 'clear-all-data'; step: 'confirm' | 'auth' | 'final-confirm' }
+  | { action: 'delete-account'; step: 'confirm' | 'auth' | 'final-confirm' }
   | null;
 
 interface VerifiedActionProof {
   nonce: string;
-  action: 'clear-khata' | 'delete-customer' | 'clear-all-data';
+  action: 'clear-khata' | 'delete-customer' | 'clear-all-data' | 'delete-account';
   customerId: string;
   issuedAt: number;
 }
@@ -121,6 +137,120 @@ function generateActionNonce(): string {
     return crypto.randomUUID();
   }
   return `sec_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function mergeRestoredCloudState(
+  current: KiranaAppState,
+  restore: CloudRestorePayload,
+  sessionMeta?: { storeId: string; syncSecret: string; account: AuthSessionResponse['account'] }
+): KiranaAppState {
+  const deletedProdSet = new Set<string>([
+    ...(current.deletedProductIds || []),
+    ...(restore.deletedProductIds || []),
+  ]);
+
+  const productMap = new Map<string, Product>();
+  for (const p of restore.products || []) {
+    if (p?.id && !deletedProdSet.has(p.id)) {
+      productMap.set(p.id, p);
+    }
+  }
+  for (const p of current.products || []) {
+    if (p?.id && !deletedProdSet.has(p.id) && !productMap.has(p.id)) {
+      productMap.set(p.id, p);
+    }
+  }
+
+  const billMap = new Map<string, Bill>();
+  for (const b of restore.bills || []) {
+    if (b?.id) billMap.set(b.id, b);
+  }
+  for (const b of current.bills || []) {
+    if (b?.id && !billMap.has(b.id)) billMap.set(b.id, b);
+  }
+  const mergedBills = Array.from(billMap.values()).sort(
+    (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+  );
+
+  const customerMap = new Map<string, Customer>();
+  for (const sc of restore.customers || []) {
+    if (sc?.id) customerMap.set(sc.id, sc);
+  }
+  for (const lc of current.customers || []) {
+    if (!lc?.id) continue;
+    const existing = customerMap.get(lc.id);
+    if (!existing) {
+      customerMap.set(lc.id, lc);
+      continue;
+    }
+    const entryMap = new Map<string, LedgerEntry>();
+    for (const entry of existing.ledger || []) {
+      if (entry?.id) entryMap.set(entry.id, entry);
+    }
+    for (const entry of lc.ledger || []) {
+      if (entry?.id && !entryMap.has(entry.id)) entryMap.set(entry.id, entry);
+    }
+    const combinedLedger = Array.from(entryMap.values()).sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+    );
+    const acc = computeLedgerAccounting(combinedLedger);
+    customerMap.set(lc.id, {
+      ...existing,
+      name: existing.name || lc.name,
+      phone: existing.phone || lc.phone || '',
+      portalCode: existing.portalCode || lc.portalCode,
+      shareToken: existing.shareToken ?? lc.shareToken ?? null,
+      shareUrl: existing.shareUrl ?? lc.shareUrl ?? null,
+      balance: acc.netBalance,
+      ledger: acc.computedLedger.map(({
+        runningNetBalance: _rnb,
+        runningStatus: _rs,
+        runningAbsAmount: _raa,
+        runningFormatted: _rf,
+        ...base
+      }) => base),
+    });
+  }
+
+  const serverProdIds = new Set((restore.products || []).map((p) => p.id));
+  const serverBillIds = new Set((restore.bills || []).map((b) => b.id));
+  const serverCustIds = new Set((restore.customers || []).map((c) => c.id));
+  const hasLocalOnlyChanges =
+    (current.pendingSync || 0) > 0 ||
+    current.products.some((p) => !serverProdIds.has(p.id)) ||
+    current.bills.some((b) => !serverBillIds.has(b.id)) ||
+    current.customers.some((c) => !serverCustIds.has(c.id));
+
+  const nextAccount =
+    sessionMeta?.account ||
+    (restore.account && current.account
+      ? {
+          ...current.account,
+          ...restore.account,
+        }
+      : current.account || null);
+
+  return normalizeKiranaState(
+    {
+      ...current,
+      storeId: sessionMeta?.storeId || restore.storeId || current.storeId,
+      syncSecret: sessionMeta?.syncSecret || current.syncSecret,
+      account: nextAccount,
+      shopName: restore.shopName || current.shopName || '',
+      sharingPreference: restore.sharingPreference || current.sharingPreference || 'whatsapp',
+      customShareTemplate: restore.customShareTemplate || current.customShareTemplate || '',
+      products: Array.from(productMap.values()),
+      deletedProductIds: Array.from(deletedProdSet),
+      customers: Array.from(customerMap.values()),
+      bills: mergedBills,
+      pendingSync: hasLocalOnlyChanges ? Math.max(1, current.pendingSync || 0) : 0,
+      pendingSyncKey: hasLocalOnlyChanges
+        ? current.pendingSyncKey || generateSyncIdempotencyKey()
+        : undefined,
+      lastSync: restore.lastSync || new Date().toISOString(),
+    },
+    false
+  );
 }
 
 export default function App() {
@@ -142,6 +272,7 @@ export default function App() {
   );
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [isSubmittingBill, setIsSubmittingBill] = useState<boolean>(false);
 
   const [looseProduct, setLooseProduct] = useState<Product | null>(null);
   const [mobileCartOpen, setMobileCartOpen] = useState<boolean>(false);
@@ -154,6 +285,8 @@ export default function App() {
     amountLabel?: string;
   } | null>(null);
   const [newCustomerContext, setNewCustomerContext] = useState<'none' | 'cart' | 'khata'>('none');
+  const [accountAuthMode, setAccountAuthMode] = useState<AccountAuthMode | null>(null);
+  const [devices, setDevices] = useState<OwnerDeviceInfo[]>([]);
   const [showSplash, setShowSplash] = useState<boolean>(true);
   const [isAppLocked, setIsAppLocked] = useState<boolean>(() =>
     Boolean(state.security?.appLockEnabled && isSecurityConfigured(state.security))
@@ -163,6 +296,8 @@ export default function App() {
   const authProofRef = useRef<VerifiedActionProof | null>(null);
   const lastBackgroundAtRef = useRef<number | null>(null);
   const isSubmittingBillRef = useRef<boolean>(false);
+  const syncRevisionRef = useRef<number>(0);
+  const syncQueueRef = useRef<Promise<KiranaAppState>>(Promise.resolve(state));
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -222,8 +357,9 @@ export default function App() {
     [simulatedOffline, browserOffline]
   );
 
-  // Hydrate offline receipt & handwritten bill attachments from IndexedDB at startup
+  // Hydrate offline receipt & handwritten bill attachments from IndexedDB at startup + validate Firebase link
   useEffect(() => {
+    void testFirestoreConnection();
     let active = true;
     void (async () => {
       try {
@@ -244,70 +380,92 @@ export default function App() {
   }, []);
 
   const executeCloudSync = useCallback(
-    async (targetState: KiranaAppState, showSuccessToast = false): Promise<KiranaAppState> => {
-      if (simulatedOffline || browserOffline) {
-        if (showSuccessToast) showToast('Connect to internet to sync backup');
-        return targetState;
-      }
-      if (!isCloudReachableFromRuntime(targetState.cloudServerUrl)) {
-        if (showSuccessToast) {
-          showToast('Set Cloud Server URL in Settings to sync from mobile APK');
+    async (targetState?: KiranaAppState, showSuccessToast = false): Promise<KiranaAppState> => {
+      const runTask = async (): Promise<KiranaAppState> => {
+        const fallbackCandidate = targetState || stateRef.current;
+        if (simulatedOffline || browserOffline) {
+          if (showSuccessToast) showToast('Connect to internet to sync backup');
+          return fallbackCandidate;
         }
-        return targetState;
-      }
+        if (!isCloudReachableFromRuntime(fallbackCandidate.cloudServerUrl)) {
+          if (showSuccessToast) {
+            showToast('Set Cloud Server URL in Settings to sync from mobile APK');
+          }
+          return fallbackCandidate;
+        }
 
-      setIsSyncing(true);
-      try {
-        const res = await syncStoreToCloud(targetState);
-        const current = stateRef.current;
-        const syncedCustomers = current.customers.map((c) => ({
-          ...c,
-          shareToken: res.activeTokens[c.id] || null,
-          shareUrl: res.shareUrls[c.id] || null,
-        }));
-        const synced: KiranaAppState = {
-          ...current,
-          storeId: res.storeId,
-          syncSecret: res.syncSecret || current.syncSecret,
-          customers: syncedCustomers,
-          pendingSync: 0,
-          pendingSyncKey: undefined,
-          lastSync: res.lastSync,
+        const snapshotRevision = syncRevisionRef.current;
+        const latestBeforeSend = stateRef.current;
+        const payloadState: KiranaAppState = {
+          ...latestBeforeSend,
+          pendingSyncKey: latestBeforeSend.pendingSyncKey || generateSyncIdempotencyKey(),
         };
-        saveToLocal(synced);
-        void syncPendingAttachments(synced);
-        if (showSuccessToast) showToast('Cloud backup synced!');
-        return synced;
-      } catch {
-        const current = stateRef.current;
-        const pendingFallback: KiranaAppState = {
-          ...current,
-          pendingSync: Math.max(1, current.pendingSync || 0),
-          pendingSyncKey: current.pendingSyncKey || generateSyncIdempotencyKey(),
-        };
-        saveToLocal(pendingFallback);
-        if (showSuccessToast) showToast('Cloud sync failed — changes kept locally');
-        return pendingFallback;
-      } finally {
-        setIsSyncing(false);
-      }
+
+        setIsSyncing(true);
+        try {
+          const res = await syncStoreToCloud(payloadState);
+          const current = stateRef.current;
+          const hasNewerEdits = syncRevisionRef.current !== snapshotRevision;
+          const syncedCustomers = current.customers.map((c) => ({
+            ...c,
+            shareToken: res.activeTokens[c.id] ?? c.shareToken ?? null,
+            shareUrl: res.shareUrls[c.id] ?? c.shareUrl ?? null,
+          }));
+          const synced: KiranaAppState = {
+            ...current,
+            storeId: res.storeId,
+            syncSecret: res.syncSecret || current.syncSecret,
+            customers: syncedCustomers,
+            deletedProductIds: hasNewerEdits ? current.deletedProductIds : [],
+            pendingSync: hasNewerEdits ? Math.max(1, current.pendingSync || 1) : 0,
+            pendingSyncKey: hasNewerEdits
+              ? current.pendingSyncKey || generateSyncIdempotencyKey()
+              : undefined,
+            lastSync: res.lastSync,
+          };
+          saveToLocal(synced);
+          await syncPendingAttachments(synced);
+          void mirrorStoreSummaryToFirestore(synced).catch(() => undefined);
+          if (showSuccessToast && !hasNewerEdits) showToast('Cloud backup synced!');
+          return synced;
+        } catch {
+          const current = stateRef.current;
+          const pendingFallback: KiranaAppState = {
+            ...current,
+            pendingSync: Math.max(1, current.pendingSync || 0),
+            pendingSyncKey: current.pendingSyncKey || generateSyncIdempotencyKey(),
+          };
+          saveToLocal(pendingFallback);
+          if (showSuccessToast) showToast('Cloud sync failed — changes kept locally');
+          return pendingFallback;
+        } finally {
+          setIsSyncing(false);
+        }
+      };
+
+      const queued = syncQueueRef.current.then(runTask, runTask);
+      syncQueueRef.current = queued;
+      return queued;
     },
     [simulatedOffline, browserOffline, saveToLocal, showToast, syncPendingAttachments]
   );
 
   const persistState = useCallback(
     (nextState: KiranaAppState, recordPending = true) => {
+      if (recordPending) {
+        syncRevisionRef.current += 1;
+      }
       const updated: KiranaAppState = {
         ...nextState,
         pendingSync: recordPending ? (nextState.pendingSync || 0) + 1 : nextState.pendingSync,
         pendingSyncKey: recordPending
-          ? nextState.pendingSyncKey || generateSyncIdempotencyKey()
+          ? generateSyncIdempotencyKey()
           : nextState.pendingSyncKey,
       };
       saveToLocal(updated);
 
       if (recordPending && !offline && isCloudReachableFromRuntime(updated.cloudServerUrl)) {
-        void executeCloudSync(updated, false);
+        void executeCloudSync(undefined, false);
       }
     },
     [offline, saveToLocal, executeCloudSync]
@@ -367,8 +525,12 @@ export default function App() {
   useEffect(() => {
     const handleOnline = () => {
       setBrowserOffline(false);
-      if (!simulatedOffline && stateRef.current.pendingSync > 0) {
-        void executeCloudSync(stateRef.current, true);
+      if (!simulatedOffline) {
+        if (stateRef.current.pendingSync > 0) {
+          void executeCloudSync(stateRef.current, true);
+        } else {
+          void syncPendingAttachments(stateRef.current);
+        }
       }
     };
     const handleOffline = () => {
@@ -381,38 +543,37 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [simulatedOffline, executeCloudSync, showToast]);
+  }, [simulatedOffline, executeCloudSync, syncPendingAttachments, showToast]);
+
+  // Background retry timer for queued offline store mutations and pending image attachments
+  useEffect(() => {
+    if (offline) return;
+    const runPendingFlush = async () => {
+      const current = stateRef.current;
+      if (!isCloudReachableFromRuntime(current.cloudServerUrl)) return;
+      if (current.pendingSync > 0) {
+        await executeCloudSync(current, false);
+      } else if (current.storeId && current.syncSecret) {
+        await syncPendingAttachments(current);
+      }
+    };
+    void runPendingFlush();
+    const timer = window.setInterval(() => {
+      void runPendingFlush();
+    }, 25000);
+    return () => window.clearInterval(timer);
+  }, [offline, executeCloudSync, syncPendingAttachments]);
 
   const toggleNetworkSimulation = () => {
     const nextSimOffline = !simulatedOffline;
     setSimulatedOffline(nextSimOffline);
-    if (!nextSimOffline && !browserOffline && stateRef.current.pendingSync > 0) {
-      setIsSyncing(true);
-      void (async () => {
-        try {
-          const synced = await syncStoreToCloud(stateRef.current);
-          const current = stateRef.current;
-          const updated: KiranaAppState = {
-            ...current,
-            storeId: synced.storeId,
-            syncSecret: synced.syncSecret || current.syncSecret,
-            customers: current.customers.map((c) => ({
-              ...c,
-              shareToken: synced.activeTokens[c.id] || null,
-              shareUrl: synced.shareUrls[c.id] || null,
-            })),
-            pendingSync: 0,
-            pendingSyncKey: undefined,
-            lastSync: synced.lastSync,
-          };
-          saveToLocal(updated);
-          showToast('Online! Offline changes synced');
-        } catch {
-          showToast('Online mode active (tap Sync Backup to retry)');
-        } finally {
-          setIsSyncing(false);
-        }
-      })();
+    if (!nextSimOffline && !browserOffline) {
+      if (stateRef.current.pendingSync > 0) {
+        void executeCloudSync(stateRef.current, true);
+      } else {
+        void syncPendingAttachments(stateRef.current);
+        showToast('Online Mode Active');
+      }
     } else {
       showToast(
         nextSimOffline || browserOffline
@@ -535,9 +696,10 @@ export default function App() {
     }
   };
 
-  const handleFinalizeBill = () => {
+  const handleFinalizeBill = async () => {
     if (cart.length === 0 || isSubmittingBillRef.current) return;
     isSubmittingBillRef.current = true;
+    setIsSubmittingBill(true);
     try {
       const currentState = stateRef.current;
       const activeCustId =
@@ -743,7 +905,7 @@ export default function App() {
       if (createdAttachment) {
         const att = createdAttachment;
         setAttachmentMap((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: att }));
-        void saveAttachmentNonOverwriting(att);
+        await saveAttachmentNonOverwriting(att);
       }
 
       const nextState: KiranaAppState = {
@@ -762,6 +924,7 @@ export default function App() {
     } finally {
       window.setTimeout(() => {
         isSubmittingBillRef.current = false;
+        setIsSubmittingBill(false);
       }, 250);
     }
   };
@@ -921,7 +1084,7 @@ export default function App() {
   };
 
   const consumeValidProof = (
-    action: 'clear-khata' | 'delete-customer' | 'clear-all-data',
+    action: 'clear-khata' | 'delete-customer' | 'clear-all-data' | 'delete-account',
     customerId: string,
     nonce: string
   ): boolean => {
@@ -1018,8 +1181,34 @@ export default function App() {
     setCart([]);
     setPartialPaidInput('');
     setSelectedCustomerId('');
+    setDevices([]);
     setIsAppLocked(false);
     showToast('All store data erased');
+  };
+
+  const executeAuthorizedDeleteAccount = async (nonce: string) => {
+    if (!consumeValidProof('delete-account', '__STORE__', nonce)) {
+      showToast('Security verification required before deleting cloud account');
+      return;
+    }
+    try {
+      await deleteAccountRemote(stateRef.current);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete cloud account right now');
+      return;
+    }
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    await clearAllAttachmentsStorage();
+    setAttachmentMap({});
+    const fresh = createEmptyStoreState();
+    saveToLocal(fresh);
+    setCart([]);
+    setPartialPaidInput('');
+    setSelectedCustomerId('');
+    setDevices([]);
+    setIsAppLocked(false);
+    showToast('Cloud account and all store records permanently deleted');
   };
 
   const handleRequestClearKhata = (customer: Customer) => {
@@ -1035,6 +1224,11 @@ export default function App() {
   const handleRequestClearAllData = () => {
     authProofRef.current = null;
     setProtectedWorkflow({ action: 'clear-all-data', step: 'confirm' });
+  };
+
+  const handleRequestDeleteAccount = () => {
+    authProofRef.current = null;
+    setProtectedWorkflow({ action: 'delete-account', step: 'confirm' });
   };
 
   const handleEnsureCustomerShareLink = useCallback(
@@ -1103,11 +1297,141 @@ export default function App() {
   };
 
   const handleDeleteProduct = (productId: string) => {
-    const nextProducts = state.products.filter((p) => p.id !== productId);
+    const current = stateRef.current;
+    const nextProducts = current.products.filter((p) => p.id !== productId);
+    const nextDeletedIds = Array.from(new Set([...(current.deletedProductIds || []), productId]));
     setCart((prev) => prev.filter((c) => c.productId !== productId));
-    persistState({ ...state, products: nextProducts }, true);
+    if (!offline && current.storeId && current.syncSecret) {
+      void deleteProductRemote(current, productId);
+    }
+    persistState({ ...current, products: nextProducts, deletedProductIds: nextDeletedIds }, true);
     showToast('Product deleted');
   };
+
+  /* ---------------- CLOUD ACCOUNT, RESTORE & DEVICE HANDLERS ---------------- */
+  const handleRefreshDevices = useCallback(async () => {
+    const current = stateRef.current;
+    if (!current.storeId || !current.syncSecret || offline) return;
+    const list = await listStoreDevicesRemote(current);
+    setDevices(list);
+  }, [offline]);
+
+  const handleAuthenticatedSession = useCallback(
+    async (result: AuthSessionResponse) => {
+      const restoredAttMap = await saveRestoredAttachmentsBatch(result.restore.attachments || []);
+      if (Object.keys(restoredAttMap).length > 0) {
+        setAttachmentMap((prev) => ({ ...prev, ...restoredAttMap }));
+      }
+
+      const merged = mergeRestoredCloudState(stateRef.current, result.restore, {
+        storeId: result.storeId,
+        syncSecret: result.syncSecret,
+        account: result.account,
+      });
+      saveToLocal(merged);
+
+      if (merged.customers.length > 0 && !selectedCustomerId) {
+        setSelectedCustomerId(merged.customers[0].id);
+      }
+
+      void listStoreDevicesRemote(merged).then(setDevices);
+
+      if (merged.pendingSync > 0) {
+        void executeCloudSync(undefined, false);
+      } else {
+        void mirrorStoreSummaryToFirestore(merged).catch(() => undefined);
+      }
+
+      showToast(
+        `Account linked (${merged.products.length} items, ${merged.customers.length} customers restored)`
+      );
+    },
+    [saveToLocal, selectedCustomerId, executeCloudSync, showToast]
+  );
+
+  const handlePullCloudRestore = useCallback(async () => {
+    const current = stateRef.current;
+    if (offline) {
+      showToast('Connect to internet to restore from cloud');
+      return;
+    }
+    try {
+      const restore = await fetchFullStoreRestore(current);
+      const restoredAttMap = await saveRestoredAttachmentsBatch(restore.attachments || []);
+      if (Object.keys(restoredAttMap).length > 0) {
+        setAttachmentMap((prev) => ({ ...prev, ...restoredAttMap }));
+      }
+      const merged = mergeRestoredCloudState(current, restore);
+      saveToLocal(merged);
+      if (merged.customers.length > 0 && !selectedCustomerId) {
+        setSelectedCustomerId(merged.customers[0].id);
+      }
+      void listStoreDevicesRemote(merged).then(setDevices);
+      showToast(
+        `Restored ${merged.products.length} items, ${merged.customers.length} customers, ${restore.attachments.length} receipts`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to restore cloud backup');
+    }
+  }, [offline, saveToLocal, selectedCustomerId, showToast]);
+
+  const handleRevokeDevice = useCallback(
+    async (deviceId: string) => {
+      try {
+        const updatedList = await revokeStoreDeviceRemote(stateRef.current, deviceId);
+        setDevices(updatedList);
+        showToast('Device access revoked');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to revoke device');
+      }
+    },
+    [showToast]
+  );
+
+  const handleRotateRecoveryKey = useCallback(async (): Promise<string | null> => {
+    try {
+      const newKey = await rotateRecoveryKeyRemote(stateRef.current);
+      showToast('New Account Recovery Key generated');
+      return newKey;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to rotate recovery key');
+      return null;
+    }
+  }, [showToast]);
+
+  const handleCreateCloudSnapshot = useCallback(async () => {
+    try {
+      const snap = await createCloudSnapshotRemote(stateRef.current);
+      showToast(`Cloud DB snapshot saved (${Math.max(1, Math.round(snap.sizeBytes / 1024))} KB)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to create cloud snapshot');
+    }
+  }, [showToast]);
+
+  const handleLogoutDevice = useCallback(async () => {
+    await logoutCurrentDeviceRemote(stateRef.current);
+    const updated: KiranaAppState = {
+      ...stateRef.current,
+      account: null,
+      storeId: undefined,
+      syncSecret: undefined,
+    };
+    saveToLocal(updated);
+    setDevices([]);
+    showToast('Signed out of cloud account on this device (local store kept)');
+  }, [saveToLocal, showToast]);
+
+  // Auto-load connected devices when viewing Settings -> Backup
+  useEffect(() => {
+    if (
+      activeTab === 'settings' &&
+      settingsSubScreen === 'backup' &&
+      state.account &&
+      !offline
+    ) {
+      void handleRefreshDevices();
+    }
+  }, [activeTab, settingsSubScreen, state.account, offline, handleRefreshDevices]);
 
   const handleUpdateShopName = (name: string) => {
     persistState({ ...state, shopName: name }, true);
@@ -1473,6 +1797,7 @@ export default function App() {
                 }}
                 onOpenNewCustomer={() => setNewCustomerContext('cart')}
                 onFinalizeBill={handleFinalizeBill}
+                isSubmittingBill={isSubmittingBill}
               />
             </aside>
           </div>
@@ -1539,6 +1864,9 @@ export default function App() {
             lastSync={state.lastSync}
             offline={offline}
             isSyncing={isSyncing}
+            storeId={state.storeId}
+            account={state.account || null}
+            devices={devices}
             onUpdateShopName={handleUpdateShopName}
             onUpdateSharingPreference={handleUpdateSharingPreference}
             onUpdateCustomShareTemplate={handleUpdateCustomShareTemplate}
@@ -1550,6 +1878,14 @@ export default function App() {
             onLockNow={() => setIsAppLocked(true)}
             onReplaySplash={() => setShowSplash(true)}
             onSyncNow={runCloudSync}
+            onPullCloudRestore={handlePullCloudRestore}
+            onOpenAccountAuth={(mode) => setAccountAuthMode(mode)}
+            onRefreshDevices={handleRefreshDevices}
+            onRevokeDevice={handleRevokeDevice}
+            onRotateRecoveryKey={handleRotateRecoveryKey}
+            onCreateCloudSnapshot={handleCreateCloudSnapshot}
+            onLogoutDevice={handleLogoutDevice}
+            onRequestDeleteAccount={handleRequestDeleteAccount}
             onDownloadBackup={handleDownloadBackup}
             onRestoreBackup={handleRestoreBackup}
             onRequestClearAllData={handleRequestClearAllData}
@@ -1647,6 +1983,7 @@ export default function App() {
               }}
               onOpenNewCustomer={() => setNewCustomerContext('cart')}
               onFinalizeBill={handleFinalizeBill}
+              isSubmittingBill={isSubmittingBill}
             />
           </div>
         </div>
@@ -1699,6 +2036,17 @@ export default function App() {
         <PopupCalculatorModal onClose={() => setCalculatorOpen(false)} />
       )}
 
+      {/* Cloud Account Registration, Sign-In & Recovery Modal */}
+      {accountAuthMode && (
+        <AccountAuthModal
+          initialMode={accountAuthMode}
+          state={state}
+          onClose={() => setAccountAuthMode(null)}
+          onAuthenticated={handleAuthenticatedSession}
+          onNotify={showToast}
+        />
+      )}
+
       {/* Step 1: Confirmation Warning before Security Auth Gate */}
       {protectedWorkflow?.step === 'confirm' && (
         <DeleteWarningModal
@@ -1707,14 +2055,18 @@ export default function App() {
               ? `Clear Khata for "${protectedWorkflow.customer.name}"?`
               : protectedWorkflow.action === 'delete-customer'
                 ? `Delete Customer "${protectedWorkflow.customer.name}"?`
-                : 'Erase All Store Data?'
+                : protectedWorkflow.action === 'delete-account'
+                  ? 'Permanently Delete Cloud Account & Store?'
+                  : 'Erase All Store Data?'
           }
           warningMessage={
             protectedWorkflow.action === 'clear-khata'
               ? `Are you sure you want to clear all ${protectedWorkflow.customer.ledger.length} transaction entries for "${protectedWorkflow.customer.name}" and reset their balance to Rs. 0? You will be asked to verify with PIN or Biometric authentication next.`
               : protectedWorkflow.action === 'delete-customer'
                 ? `Warning: This will permanently delete "${protectedWorkflow.customer.name}", all ${protectedWorkflow.customer.ledger.length} Khata entries, and revoke any shared web links. Owner authentication is required before deletion.`
-                : `Warning: This will permanently erase all ${state.products.length} products, all ${state.customers.length} customers & Khata ledgers, and all ${state.bills.length} saved bills from this device. Owner PIN or Biometric authentication is required.`
+                : protectedWorkflow.action === 'delete-account'
+                  ? `Warning: This will permanently delete your Cloud Account (${state.account?.phone || ''}), erase all cloud backups & customer share links, and wipe local store data from this device.`
+                  : `Warning: This will permanently erase all ${state.products.length} products, all ${state.customers.length} customers & Khata ledgers, and all ${state.bills.length} saved bills from this device. Owner PIN or Biometric authentication is required.`
           }
           confirmLabel={
             protectedWorkflow.action === 'clear-khata'
@@ -1732,7 +2084,7 @@ export default function App() {
         />
       )}
 
-      {/* Step 2: Mandatory Owner Security Authentication Gate (Clear Khata / Delete Customer / Erase All Data) */}
+      {/* Step 2: Mandatory Owner Security Authentication Gate (Clear Khata / Delete Customer / Erase All Data / Delete Account) */}
       {protectedWorkflow?.step === 'auth' && (
         <AuthGateModal
           mode="action-verify"
@@ -1741,10 +2093,12 @@ export default function App() {
               ? 'Verify to Clear Customer Khata'
               : protectedWorkflow.action === 'delete-customer'
                 ? 'Verify to Delete Customer'
-                : 'Verify to Erase All Store Data'
+                : protectedWorkflow.action === 'delete-account'
+                  ? 'Verify to Delete Cloud Account'
+                  : 'Verify to Erase All Store Data'
           }
           subtitle={
-            protectedWorkflow.action === 'clear-all-data'
+            protectedWorkflow.action === 'clear-all-data' || protectedWorkflow.action === 'delete-account'
               ? `Confirm store owner identity for "${displayBrand}"`
               : `Confirm identity for "${protectedWorkflow.customer.name}"`
           }
@@ -1770,7 +2124,9 @@ export default function App() {
             const nonce = generateActionNonce();
             const target = protectedWorkflow;
             const targetEntityId =
-              target.action === 'clear-all-data' ? '__STORE__' : target.customer.id;
+              target.action === 'clear-all-data' || target.action === 'delete-account'
+                ? '__STORE__'
+                : target.customer.id;
             authProofRef.current = {
               nonce,
               action: target.action,
@@ -1786,6 +2142,11 @@ export default function App() {
                 customer: target.customer,
                 step: 'final-confirm',
               });
+            } else if (target.action === 'delete-account') {
+              setProtectedWorkflow({
+                action: 'delete-account',
+                step: 'final-confirm',
+              });
             } else {
               setProtectedWorkflow({
                 action: 'clear-all-data',
@@ -1796,7 +2157,7 @@ export default function App() {
         />
       )}
 
-      {/* Step 3: Final Irreversible Confirmation (Delete Customer / Erase Store after Authentication) */}
+      {/* Step 3: Final Irreversible Confirmation (Delete Customer / Erase Store / Delete Account after Authentication) */}
       {protectedWorkflow?.step === 'final-confirm' &&
         protectedWorkflow.action === 'delete-customer' && (
           <DeleteWarningModal
@@ -1832,6 +2193,25 @@ export default function App() {
               const nonce = authProofRef.current?.nonce || '';
               setProtectedWorkflow(null);
               executeAuthorizedClearAllData(nonce);
+            }}
+          />
+        )}
+
+      {protectedWorkflow?.step === 'final-confirm' &&
+        protectedWorkflow.action === 'delete-account' && (
+          <DeleteWarningModal
+            title="Final Confirmation: Delete Cloud Account?"
+            warningMessage="Authentication verified. Confirm permanent deletion of your Cloud Account, synced cloud database records, shared links, and local data. This cannot be undone."
+            confirmLabel="Delete Cloud Account Forever"
+            requireAck
+            onCancel={() => {
+              authProofRef.current = null;
+              setProtectedWorkflow(null);
+            }}
+            onConfirm={() => {
+              const nonce = authProofRef.current?.nonce || '';
+              setProtectedWorkflow(null);
+              void executeAuthorizedDeleteAccount(nonce);
             }}
           />
         )}

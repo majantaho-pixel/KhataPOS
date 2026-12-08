@@ -114,9 +114,28 @@ export interface CartItem {
   total: number;
 }
 
+export interface OwnerDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  createdAt: string;
+  lastSeenAt: string;
+  revokedAt?: string | null;
+  current?: boolean;
+}
+
+export interface OwnerAccountProfile {
+  accountId: string;
+  phone: string;
+  ownerName?: string;
+  deviceId: string;
+  deviceName?: string;
+  linkedAt: string;
+}
+
 export interface KiranaAppState {
   storeId?: string;
   syncSecret?: string;
+  account?: OwnerAccountProfile | null;
   shopName?: string;
   sharingPreference?: SharingPreference;
   customShareTemplate?: string;
@@ -126,6 +145,7 @@ export interface KiranaAppState {
   showPopupCalculator?: boolean;
   security?: SecuritySettings;
   products: Product[];
+  deletedProductIds?: string[];
   customers: Customer[];
   bills: Bill[];
   pendingSync: number;
