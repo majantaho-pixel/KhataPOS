@@ -13,6 +13,7 @@ const OPERATORS = new Set(['+', '−', '×', '÷', '-', '*', '/']);
 
 export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onClose }) => {
   const [expression, setExpression] = useState<string>('');
+  const [lastExpression, setLastExpression] = useState<string>('');
   const [evaluatedResult, setEvaluatedResult] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -27,16 +28,20 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
       setErrorMsg(null);
       const isOp = OPERATORS.has(ch);
 
-      setExpression((prev) => {
-        if (evaluatedResult !== null) {
-          setEvaluatedResult(null);
-          if (isOp || ch === '%') {
-            const seed = prev.trim();
-            return `${seed}${ch}`;
-          }
-          return ch === '.' ? '0.' : ch;
+      if (evaluatedResult !== null) {
+        setEvaluatedResult(null);
+        setLastExpression('');
+        if (isOp || ch === '%') {
+          setExpression((prev) => `${prev.trim()}${ch}`);
+        } else if (ch === '.') {
+          setExpression('0.');
+        } else {
+          setExpression(ch);
         }
+        return;
+      }
 
+      setExpression((prev) => {
         if (!prev) {
           if (ch === '×' || ch === '÷' || ch === '%' || ch === ')') return '';
           if (ch === '.') return '0.';
@@ -44,9 +49,30 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
         }
 
         const last = prev.slice(-1);
+
+        // Prevent duplicate decimal point in the same numeric segment
+        if (ch === '.') {
+          const segmentMatch = /(\d*\.?\d*)$/.exec(prev);
+          if (segmentMatch && segmentMatch[1].includes('.')) {
+            return prev;
+          }
+          if (last === '' || OPERATORS.has(last) || last === '(') {
+            return `${prev}0.`;
+          }
+        }
+
+        // Prevent invalid operators right after '('
+        if ((ch === '×' || ch === '÷' || ch === '%' || ch === ')') && (last === '(' || OPERATORS.has(last))) {
+          if ((ch === '×' || ch === '÷') && OPERATORS.has(last) && prev.slice(-2, -1) !== '(') {
+            return `${prev.slice(0, -1)}${ch}`;
+          }
+          return prev;
+        }
+
         if (isOp && OPERATORS.has(last)) {
           return `${prev.slice(0, -1)}${ch}`;
         }
+
         return `${prev}${ch}`;
       });
     },
@@ -55,6 +81,7 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
 
   const handleClear = useCallback(() => {
     setExpression('');
+    setLastExpression('');
     setEvaluatedResult(null);
     setErrorMsg(null);
   }, []);
@@ -62,18 +89,32 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
   const handleBackspace = useCallback(() => {
     setErrorMsg(null);
     setEvaluatedResult(null);
+    setLastExpression('');
     setExpression((prev) => prev.slice(0, -1));
   }, []);
 
   const handleToggleSign = useCallback(() => {
     setErrorMsg(null);
-    setEvaluatedResult(null);
+    if (evaluatedResult !== null) {
+      setEvaluatedResult(null);
+      setLastExpression('');
+      setExpression((prev) => {
+        const num = Number(prev);
+        if (!Number.isFinite(num) || num === 0) return prev;
+        return formatCalculatorRawValue(-num);
+      });
+      return;
+    }
+
     setExpression((prev) => {
       if (!prev) return '(-';
-      // Toggle trailing number or trailing (-num)
       const wrappedMatch = /\(-(\d*\.?\d*)\)$/.exec(prev);
       if (wrappedMatch) {
         return `${prev.slice(0, wrappedMatch.index)}${wrappedMatch[1]}`;
+      }
+      const leadingNegMatch = /^-(\d*\.?\d+)$/.exec(prev);
+      if (leadingNegMatch) {
+        return leadingNegMatch[1];
       }
       const numMatch = /(\d*\.?\d+)$/.exec(prev);
       if (numMatch) {
@@ -84,13 +125,14 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
       }
       return `${prev}(-`;
     });
-  }, []);
+  }, [evaluatedResult]);
 
   const handleEquals = useCallback(() => {
     if (!expression.trim()) return;
     const res = evaluateCalculatorExpression(expression);
     if (res.ok) {
       setErrorMsg(null);
+      setLastExpression(`${expression} =`);
       setEvaluatedResult(res.formatted);
       setExpression(formatCalculatorRawValue(res.value));
     } else {
@@ -100,6 +142,8 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -146,6 +190,7 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
 
   const handleSafeClose = () => {
     setExpression('');
+    setLastExpression('');
     setEvaluatedResult(null);
     setErrorMsg(null);
     onClose();
@@ -190,12 +235,12 @@ export const PopupCalculatorModal: React.FC<PopupCalculatorModalProps> = ({ onCl
         </div>
 
         {/* Display Screen */}
-        <div className="bg-slate-900 text-white rounded-2xl p-3.5 mb-3.5 min-h-[92px] flex flex-col justify-between text-right">
+        <div className="bg-slate-900 text-white rounded-2xl p-3.5 mb-3.5 min-h-[96px] flex flex-col justify-between text-right">
           <div
-            className="text-xs sm:text-sm font-mono text-slate-300 break-all min-h-[20px] tabular-nums"
+            className="text-xs sm:text-sm font-mono text-slate-400 break-all min-h-[20px] tabular-nums"
             data-testid="calc-expression-display"
           >
-            {expression || '0'}
+            {lastExpression || expression || '0'}
           </div>
           <div className="mt-1">
             {errorMsg ? (

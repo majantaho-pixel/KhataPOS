@@ -27,6 +27,24 @@ export interface Product {
   lowLimit: number;
 }
 
+export type AttachmentType = 'AUTO_RECEIPT' | 'MANUAL_UDHAR_BILL';
+
+export type AttachmentSyncStatus = 'pending' | 'synced' | 'failed';
+
+export interface LedgerAttachment {
+  id: string;
+  customerId: string;
+  transactionId: string;
+  billId?: string;
+  type: AttachmentType;
+  mimeType: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  createdAt: string;
+  syncStatus: AttachmentSyncStatus;
+}
+
 export interface LedgerItem {
   name: string;
   qtyLabel: string;
@@ -40,6 +58,10 @@ export interface LedgerEntry {
   amount: number;
   items?: LedgerItem[];
   note?: string;
+  billId?: string;
+  entrySource?: 'pos_bill' | 'manual_udhar' | 'payment';
+  attachmentId?: string;
+  attachmentType?: AttachmentType;
 }
 
 export interface Customer {

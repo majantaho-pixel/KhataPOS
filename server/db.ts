@@ -2,7 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Bill, Customer, LedgerEntry, Product, SharingPreference } from '../src/types.ts';
+import type {
+  Bill,
+  Customer,
+  LedgerAttachment,
+  LedgerEntry,
+  Product,
+  SharingPreference,
+} from '../src/types.ts';
 import { computeLedgerAccounting } from '../src/utils/ledgerAccounting.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -70,6 +77,25 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_tokens_store_cust_status
     ON customer_share_tokens(store_id, customer_id, status);
+
+  CREATE TABLE IF NOT EXISTS ledger_attachments (
+    store_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    customer_id TEXT NOT NULL,
+    transaction_id TEXT NOT NULL,
+    bill_id TEXT,
+    attachment_type TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    data_url TEXT NOT NULL,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (store_id, attachment_id),
+    FOREIGN KEY (store_id, customer_id) REFERENCES customers(store_id, customer_id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_attachments_store_cust_tx
+    ON ledger_attachments(store_id, customer_id, transaction_id);
 `);
 
 // Schema migration for pre-existing databases lacking expires_at
@@ -552,3 +578,157 @@ export function getPublicLedgerByToken(token: string): PublicSharedLedgerRecord 
     ledger: parsedLedger,
   };
 }
+
+export function upsertAttachmentsForStoreTx(
+  storeId: string,
+  attachments: LedgerAttachment[]
+): { syncedIds: string[]; skippedIds: string[] } {
+  const syncedIds: string[] = [];
+  const skippedIds: string[] = [];
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return { syncedIds, skippedIds };
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const checkCustomerStmt = db.prepare(
+      'SELECT 1 AS ok FROM customers WHERE store_id = ? AND customer_id = ? LIMIT 1'
+    );
+    const checkExistingTxStmt = db.prepare(
+      `SELECT attachment_id FROM ledger_attachments
+       WHERE store_id = ? AND customer_id = ? AND transaction_id = ? LIMIT 1`
+    );
+    const insertStmt = db.prepare(
+      `INSERT OR IGNORE INTO ledger_attachments (
+         store_id, attachment_id, customer_id, transaction_id, bill_id,
+         attachment_type, mime_type, data_url, width, height, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const att of attachments) {
+      if (!att || !att.id || !att.customerId || !att.transactionId) continue;
+
+      const custExists = checkCustomerStmt.get(storeId, att.customerId) as { ok: number } | undefined;
+      if (!custExists) {
+        skippedIds.push(att.id);
+        continue;
+      }
+
+      // Enforce immutable non-overwriting semantics per (store, customer, transaction)
+      const existingForTx = checkExistingTxStmt.get(
+        storeId,
+        att.customerId,
+        att.transactionId
+      ) as { attachment_id: string } | undefined;
+      if (existingForTx && existingForTx.attachment_id !== att.id) {
+        syncedIds.push(att.id);
+        continue;
+      }
+
+      insertStmt.run(
+        storeId,
+        att.id,
+        att.customerId,
+        att.transactionId,
+        att.billId || null,
+        att.type,
+        att.mimeType,
+        att.dataUrl,
+        Math.max(0, Math.round(att.width || 0)),
+        Math.max(0, Math.round(att.height || 0)),
+        att.createdAt || new Date().toISOString()
+      );
+      syncedIds.push(att.id);
+    }
+
+    db.exec('COMMIT');
+    return { syncedIds, skippedIds };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getStoreAttachmentById(
+  storeId: string,
+  attachmentId: string
+): LedgerAttachment | null {
+  const row = db
+    .prepare(
+      `SELECT attachment_id, customer_id, transaction_id, bill_id, attachment_type,
+              mime_type, data_url, width, height, created_at
+       FROM ledger_attachments
+       WHERE store_id = ? AND attachment_id = ?
+       LIMIT 1`
+    )
+    .get(storeId, attachmentId) as
+    | {
+        attachment_id: string;
+        customer_id: string;
+        transaction_id: string;
+        bill_id: string | null;
+        attachment_type: 'AUTO_RECEIPT' | 'MANUAL_UDHAR_BILL';
+        mime_type: string;
+        data_url: string;
+        width: number;
+        height: number;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+  return {
+    id: row.attachment_id,
+    customerId: row.customer_id,
+    transactionId: row.transaction_id,
+    billId: row.bill_id || undefined,
+    type: row.attachment_type,
+    mimeType: row.mime_type,
+    dataUrl: row.data_url,
+    width: row.width,
+    height: row.height,
+    createdAt: row.created_at,
+    syncStatus: 'synced',
+  };
+}
+
+export function listStoreAttachmentsForCustomer(
+  storeId: string,
+  customerId: string
+): LedgerAttachment[] {
+  const rows = db
+    .prepare(
+      `SELECT attachment_id, customer_id, transaction_id, bill_id, attachment_type,
+              mime_type, data_url, width, height, created_at
+       FROM ledger_attachments
+       WHERE store_id = ? AND customer_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(storeId, customerId) as Array<{
+    attachment_id: string;
+    customer_id: string;
+    transaction_id: string;
+    bill_id: string | null;
+    attachment_type: 'AUTO_RECEIPT' | 'MANUAL_UDHAR_BILL';
+    mime_type: string;
+    data_url: string;
+    width: number;
+    height: number;
+    created_at: string;
+  }>;
+
+  return rows.map((row) => ({
+    id: row.attachment_id,
+    customerId: row.customer_id,
+    transactionId: row.transaction_id,
+    billId: row.bill_id || undefined,
+    type: row.attachment_type,
+    mimeType: row.mime_type,
+    dataUrl: row.data_url,
+    width: row.width,
+    height: row.height,
+    createdAt: row.created_at,
+    syncStatus: 'synced',
+  }));
+}
+

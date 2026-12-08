@@ -22,8 +22,11 @@ import {
   Check,
   Send,
   ShieldCheck,
+  FilePlus2,
+  FileText,
+  Image as ImageIcon,
 } from 'lucide-react';
-import { Customer, SharingPreference } from '../types';
+import { Customer, LedgerAttachment, SharingPreference } from '../types';
 import { formatDate, formatWaPhone, isValidPhone } from '../data/defaultData';
 import {
   buildCustomerShareMessage,
@@ -32,7 +35,9 @@ import {
   getTotalCustomerAdvanceCredit,
   getTotalMarketUdhar,
 } from '../utils/ledgerAccounting';
+import type { CompressedUploadResult } from '../utils/attachmentStorage';
 import { DeleteWarningModal } from './DeleteWarningModal';
+import { ManualUdharModal } from './ManualUdharModal';
 
 interface KhataViewProps {
   shopName: string;
@@ -43,8 +48,20 @@ interface KhataViewProps {
   pendingSync: number;
   compact?: boolean;
   securityConfigured: boolean;
+  attachmentMap: Record<string, LedgerAttachment>;
   onOpenNewCustomer: () => void;
   onReceivePayment: (customerId: string, amount: number, note: string) => void;
+  onSaveManualUdhar: (
+    customerId: string,
+    amount: number,
+    image: CompressedUploadResult
+  ) => Promise<void>;
+  onOpenAttachmentPreview: (params: {
+    attachmentId: string;
+    title: string;
+    subtitle?: string;
+    amountLabel?: string;
+  }) => Promise<void>;
   onUpdateCustomer: (customerId: string, name: string, phone: string) => void;
   onRequestDeleteCustomer: (customer: Customer) => void;
   onRequestClearKhata: (customer: Customer) => void;
@@ -69,8 +86,11 @@ export const KhataView: React.FC<KhataViewProps> = ({
   pendingSync,
   compact = false,
   securityConfigured,
+  attachmentMap,
   onOpenNewCustomer,
   onReceivePayment,
+  onSaveManualUdhar,
+  onOpenAttachmentPreview,
   onUpdateCustomer,
   onRequestDeleteCustomer,
   onRequestClearKhata,
@@ -98,6 +118,8 @@ export const KhataView: React.FC<KhataViewProps> = ({
   const [shareBusy, setShareBusy] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [pendingWarning, setPendingWarning] = useState<PendingWarningAction>(null);
+  const [manualUdharOpen, setManualUdharOpen] = useState(false);
+  const [openingAttachmentId, setOpeningAttachmentId] = useState<string | null>(null);
 
   const totalUdhar = getTotalMarketUdhar(customers);
   const totalAdvanceCredit = getTotalCustomerAdvanceCredit(customers);
@@ -520,6 +542,15 @@ export const KhataView: React.FC<KhataViewProps> = ({
 
                   <button
                     type="button"
+                    onClick={() => setManualUdharOpen(true)}
+                    className="w-full min-h-[42px] mt-2 px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-bold rounded-xl flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                  >
+                    <FilePlus2 className="w-4 h-4" />
+                    <span>+ Add Manual Udhar Bill</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setSubview('portal')}
                     className="w-full min-h-[42px] mt-2 px-3 py-2 bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-colors"
                   >
@@ -536,59 +567,123 @@ export const KhataView: React.FC<KhataViewProps> = ({
                   <p className="text-sm text-slate-500 py-4 text-center">No transactions yet.</p>
                 ) : (
                   <div className="space-y-2.5">
-                    {activeAccounting.computedLedger.map((entry, idx) => (
-                      <div
-                        key={`${entry.id}-${idx}`}
-                        className="border border-slate-200 rounded-xl p-3.5 bg-white"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`text-xs font-bold ${
-                              entry.type === 'bill' ? 'text-rose-700' : 'text-emerald-700'
-                            }`}
-                          >
-                            {entry.type === 'bill' ? 'Ration Taken (Udhar)' : 'Payment Received'}
-                          </span>
-                          <span
-                            className={`text-sm font-extrabold tabular-nums ${
-                              entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
-                            }`}
-                          >
-                            {entry.type === 'bill' ? '+' : '-'} Rs. {entry.amount.toLocaleString()}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 mt-1 tabular-nums">
-                          <span>{formatDate(entry.date)}</span>
-                          <span
-                            className={`font-bold px-2 py-0.5 rounded-full ${
-                              entry.runningStatus === 'CREDIT'
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : entry.runningStatus === 'DEBIT'
-                                  ? 'bg-rose-50 text-rose-600'
-                                  : 'bg-slate-100 text-slate-600'
-                            }`}
-                          >
-                            Bal: {formatPlainRupees(entry.runningNetBalance)}
-                          </span>
-                        </div>
-                        {entry.items && entry.items.length > 0 ? (
-                          <div className="mt-2 pt-2 border-t border-dashed border-slate-200 space-y-1 text-xs text-slate-700">
-                            {entry.items.map((item, idx) => (
-                              <div key={idx} className="flex justify-between gap-2 tabular-nums">
-                                <span>
-                                  {item.name} ({item.qtyLabel})
+                    {activeAccounting.computedLedger.map((entry, idx) => {
+                      const att = entry.attachmentId
+                        ? attachmentMap[entry.attachmentId]
+                        : undefined;
+                      const isManualUdhar = entry.entrySource === 'manual_udhar';
+                      const entryTitle =
+                        entry.type === 'payment'
+                          ? 'Payment Received'
+                          : isManualUdhar
+                            ? 'Ration Taken (Manual Udhar)'
+                            : 'Ration Taken (Udhar)';
+
+                      return (
+                        <div
+                          key={`${entry.id}-${idx}`}
+                          className="border border-slate-200 rounded-xl p-3.5 bg-white"
+                        >
+                          <div className="flex items-start gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`text-xs font-bold ${
+                                    entry.type === 'bill' ? 'text-rose-700' : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {entryTitle}
                                 </span>
-                                <span className="font-semibold">Rs. {item.total}</span>
+                                <span
+                                  className={`text-sm font-extrabold tabular-nums ${
+                                    entry.type === 'bill' ? 'text-rose-600' : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {entry.type === 'bill' ? '+' : '-'} Rs.{' '}
+                                  {entry.amount.toLocaleString()}
+                                </span>
                               </div>
-                            ))}
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 mt-1 tabular-nums">
+                                <span>{formatDate(entry.date)}</span>
+                                <span
+                                  className={`font-bold px-2 py-0.5 rounded-full ${
+                                    entry.runningStatus === 'CREDIT'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : entry.runningStatus === 'DEBIT'
+                                        ? 'bg-rose-50 text-rose-600'
+                                        : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  Bal: {formatPlainRupees(entry.runningNetBalance)}
+                                </span>
+                              </div>
+                            </div>
+
+                            {entry.attachmentId && (
+                              <button
+                                type="button"
+                                disabled={openingAttachmentId === entry.attachmentId}
+                                onClick={async () => {
+                                  const attId = entry.attachmentId;
+                                  if (!attId) return;
+                                  setOpeningAttachmentId(attId);
+                                  try {
+                                    await onOpenAttachmentPreview({
+                                      attachmentId: attId,
+                                      title: isManualUdhar
+                                        ? `${activeCustomer.name} · Handwritten Udhar Bill`
+                                        : `${activeCustomer.name} · Receipt ${
+                                            entry.billId ? `#${entry.billId}` : ''
+                                          }`.trim(),
+                                      subtitle: formatDate(entry.date),
+                                      amountLabel: `Rs. ${entry.amount.toLocaleString()}`,
+                                    });
+                                  } finally {
+                                    setOpeningAttachmentId(null);
+                                  }
+                                }}
+                                aria-label={
+                                  isManualUdhar
+                                    ? 'View handwritten Udhar bill photo'
+                                    : 'View attached digital receipt'
+                                }
+                                title="Tap to preview full bill / receipt"
+                                className="w-12 h-14 shrink-0 rounded-lg border border-slate-200 bg-slate-50 hover:border-emerald-500 overflow-hidden flex flex-col items-center justify-center transition-colors relative"
+                              >
+                                {att?.dataUrl ? (
+                                  <img
+                                    src={att.dataUrl}
+                                    alt={isManualUdhar ? 'Manual bill thumbnail' : 'Receipt thumbnail'}
+                                    className="w-full h-full object-cover object-top"
+                                  />
+                                ) : isManualUdhar ? (
+                                  <ImageIcon className="w-4 h-4 text-rose-600" />
+                                ) : (
+                                  <FileText className="w-4 h-4 text-emerald-700" />
+                                )}
+                              </button>
+                            )}
                           </div>
-                        ) : (
-                          entry.note && (
-                            <p className="text-xs text-slate-600 mt-1.5">{entry.note}</p>
-                          )
-                        )}
-                      </div>
-                    ))}
+
+                          {entry.items && entry.items.length > 0 ? (
+                            <div className="mt-2 pt-2 border-t border-dashed border-slate-200 space-y-1 text-xs text-slate-700">
+                              {entry.items.map((item, itemIdx) => (
+                                <div key={itemIdx} className="flex justify-between gap-2 tabular-nums">
+                                  <span>
+                                    {item.name} ({item.qtyLabel})
+                                  </span>
+                                  <span className="font-semibold">Rs. {item.total}</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            entry.note && (
+                              <p className="text-xs text-slate-600 mt-1.5">{entry.note}</p>
+                            )
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </>
@@ -986,6 +1081,18 @@ export const KhataView: React.FC<KhataViewProps> = ({
             setPendingWarning(null);
             await onEnsureShareLink(targetId, true);
             onNotify('New personal ledger link generated');
+          }}
+        />
+      )}
+
+      {manualUdharOpen && activeCustomer && (
+        <ManualUdharModal
+          customerName={activeCustomer.name}
+          onClose={() => setManualUdharOpen(false)}
+          onNotify={onNotify}
+          onSave={async (amount, image) => {
+            await onSaveManualUdhar(activeCustomer.id, amount, image);
+            setManualUdharOpen(false);
           }}
         />
       )}

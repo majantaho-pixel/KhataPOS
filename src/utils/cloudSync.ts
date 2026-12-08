@@ -1,4 +1,4 @@
-import type { KiranaAppState } from '../types.ts';
+import type { KiranaAppState, LedgerAttachment } from '../types.ts';
 
 export function isNativeCapacitorApp(): boolean {
   if (typeof window === 'undefined') return false;
@@ -215,3 +215,55 @@ export async function deleteCustomerRemote(
     throw new Error(errBody.error || `Unable to delete remote customer (${res.status})`);
   }
 }
+
+export async function syncAttachmentsToCloud(
+  state: KiranaAppState,
+  attachments: LedgerAttachment[]
+): Promise<{ syncedIds: string[]; skippedIds: string[] }> {
+  if (!state.storeId || !state.syncSecret || attachments.length === 0) {
+    return { syncedIds: [], skippedIds: [] };
+  }
+  const url = buildApiUrl('/api/attachments/sync', state.cloudServerUrl);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+    body: JSON.stringify({ attachments }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.error || `Attachment sync failed (${res.status})`);
+  }
+
+  return res.json();
+}
+
+export async function fetchAttachmentFromCloud(
+  state: KiranaAppState,
+  attachmentId: string
+): Promise<LedgerAttachment | null> {
+  if (!state.storeId || !state.syncSecret || !attachmentId) return null;
+  const url = buildApiUrl(
+    `/api/attachments/${encodeURIComponent(attachmentId)}`,
+    state.cloudServerUrl
+  );
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'X-Store-Id': state.storeId,
+      Authorization: `Bearer ${state.syncSecret}`,
+    },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.error || `Unable to load attachment (${res.status})`);
+  }
+  const body = (await res.json()) as { attachment?: LedgerAttachment };
+  return body.attachment || null;
+}
+

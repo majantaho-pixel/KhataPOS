@@ -21,6 +21,8 @@ import {
   CartItem,
   Customer,
   KiranaAppState,
+  LedgerAttachment,
+  LedgerEntry,
   PaymentMode,
   Product,
   SecuritySettings,
@@ -43,17 +45,30 @@ import {
 import {
   clearCustomerKhataRemote,
   deleteCustomerRemote,
+  fetchAttachmentFromCloud,
   generateSyncIdempotencyKey,
   isCloudReachableFromRuntime,
   isValidCloudServerUrl,
   requestCustomerShareLink,
   revokeCustomerShareLink,
+  syncAttachmentsToCloud,
   syncStoreToCloud,
 } from './utils/cloudSync';
+import {
+  clearAllAttachmentsStorage,
+  deleteAttachmentsForCustomer,
+  getAllAttachments,
+  getAttachmentById,
+  markAttachmentsSyncStatus,
+  saveAttachmentNonOverwriting,
+  type CompressedUploadResult,
+} from './utils/attachmentStorage';
+import { generateReceiptCanvasData } from './utils/receiptGenerator';
 import { isBiometricPromptActive, isSecurityConfigured } from './utils/security';
 import { LooseCalculatorModal } from './components/LooseCalculatorModal';
 import { CartPanel } from './components/CartPanel';
 import { ReceiptModal } from './components/ReceiptModal';
+import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
 import { KhataView } from './components/KhataView';
 import { StockView } from './components/StockView';
 import { RecordsView } from './components/RecordsView';
@@ -119,9 +134,8 @@ export default function App() {
   const [posSearch, setPosSearch] = useState('');
   const [cart, setCart] = useState<CartItem[]>([]);
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('Cash');
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
-    () => state.customers[0]?.id || ''
-  );
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
+  const [partialPaidInput, setPartialPaidInput] = useState<string>('');
 
   const [browserOffline, setBrowserOffline] = useState<boolean>(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
@@ -132,6 +146,13 @@ export default function App() {
   const [looseProduct, setLooseProduct] = useState<Product | null>(null);
   const [mobileCartOpen, setMobileCartOpen] = useState<boolean>(false);
   const [activeReceipt, setActiveReceipt] = useState<Bill | null>(null);
+  const [attachmentMap, setAttachmentMap] = useState<Record<string, LedgerAttachment>>({});
+  const [previewAttachmentState, setPreviewAttachmentState] = useState<{
+    attachment: LedgerAttachment;
+    title: string;
+    subtitle?: string;
+    amountLabel?: string;
+  } | null>(null);
   const [newCustomerContext, setNewCustomerContext] = useState<'none' | 'cart' | 'khata'>('none');
   const [showSplash, setShowSplash] = useState<boolean>(true);
   const [isAppLocked, setIsAppLocked] = useState<boolean>(() =>
@@ -169,6 +190,59 @@ export default function App() {
     }
   }, []);
 
+  const syncPendingAttachments = useCallback(
+    async (targetState: KiranaAppState) => {
+      if (simulatedOffline || browserOffline) return;
+      if (!targetState.storeId || !targetState.syncSecret) return;
+      if (!isCloudReachableFromRuntime(targetState.cloudServerUrl)) return;
+
+      try {
+        const all = await getAllAttachments();
+        const pending = all.filter((att) => att.syncStatus !== 'synced');
+        if (pending.length === 0) return;
+
+        for (let i = 0; i < pending.length; i += 10) {
+          const batch = pending.slice(i, i + 10);
+          const result = await syncAttachmentsToCloud(targetState, batch);
+          if (result.syncedIds.length > 0) {
+            await markAttachmentsSyncStatus(result.syncedIds, 'synced');
+            setAttachmentMap((prev) => {
+              const next = { ...prev };
+              for (const id of result.syncedIds) {
+                if (next[id]) next[id] = { ...next[id], syncStatus: 'synced' };
+              }
+              return next;
+            });
+          }
+        }
+      } catch {
+        // Keep attachments safely queued locally in IndexedDB for next sync
+      }
+    },
+    [simulatedOffline, browserOffline]
+  );
+
+  // Hydrate offline receipt & handwritten bill attachments from IndexedDB at startup
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const list = await getAllAttachments();
+        if (!active) return;
+        const map: Record<string, LedgerAttachment> = {};
+        for (const att of list) {
+          map[att.id] = att;
+        }
+        setAttachmentMap(map);
+      } catch {
+        // Ignore storage read failure gracefully
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const executeCloudSync = useCallback(
     async (targetState: KiranaAppState, showSuccessToast = false): Promise<KiranaAppState> => {
       if (simulatedOffline || browserOffline) {
@@ -201,6 +275,7 @@ export default function App() {
           lastSync: res.lastSync,
         };
         saveToLocal(synced);
+        void syncPendingAttachments(synced);
         if (showSuccessToast) showToast('Cloud backup synced!');
         return synced;
       } catch {
@@ -217,7 +292,7 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [simulatedOffline, browserOffline, saveToLocal, showToast]
+    [simulatedOffline, browserOffline, saveToLocal, showToast, syncPendingAttachments]
   );
 
   const persistState = useCallback(
@@ -449,12 +524,27 @@ export default function App() {
     });
   };
 
+  const handlePaymentModeChange = (mode: PaymentMode) => {
+    setPaymentMode(mode);
+    if (mode === 'Udhar') {
+      if (!selectedCustomerId && stateRef.current.customers[0]?.id) {
+        setSelectedCustomerId(stateRef.current.customers[0].id);
+      }
+    } else {
+      setPartialPaidInput('');
+    }
+  };
+
   const handleFinalizeBill = () => {
     if (cart.length === 0 || isSubmittingBillRef.current) return;
     isSubmittingBillRef.current = true;
     try {
       const currentState = stateRef.current;
-      const activeCustId = selectedCustomerId || currentState.customers[0]?.id || '';
+      const activeCustId =
+        paymentMode === 'Udhar'
+          ? selectedCustomerId || currentState.customers[0]?.id || ''
+          : selectedCustomerId || '';
+
       if (paymentMode === 'Udhar' && !activeCustId) {
         showToast('Please add or select a customer for Udhar');
         return;
@@ -495,6 +585,20 @@ export default function App() {
         return;
       }
 
+      let paidAmount = total;
+      if (paymentMode === 'Udhar') {
+        const rawPartial = partialPaidInput.trim() === '' ? 0 : Number(partialPaidInput);
+        if (!Number.isFinite(rawPartial) || rawPartial < 0) {
+          showToast('Enter a valid non-negative partial cash amount');
+          return;
+        }
+        paidAmount = roundCurrency(rawPartial);
+        if (paidAmount > total) {
+          showToast(`Partial payment cannot exceed Rs. ${total.toLocaleString()}`);
+          return;
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const existingBillIds = new Set(currentState.bills.map((b) => b.id));
       let maxBillNum = 1000;
@@ -524,42 +628,6 @@ export default function App() {
         };
       });
 
-      let customerName = 'Walk-in Customer';
-      let billCustId: string | null = null;
-      let nextCustomers = currentState.customers;
-
-      if (paymentMode === 'Udhar') {
-        const cust = currentState.customers.find((c) => c.id === activeCustId);
-        if (cust) {
-          customerName = cust.name;
-          billCustId = cust.id;
-          const entryId = `l_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          nextCustomers = currentState.customers.map((c) => {
-            if (c.id !== cust.id) return c;
-            const nextLedger = [
-              {
-                id: entryId,
-                type: 'bill' as const,
-                date: nowIso,
-                amount: total,
-                items: cart.map((ci) => ({
-                  name: ci.name,
-                  qtyLabel: ci.qtyLabel,
-                  total: roundCurrency(ci.total),
-                })),
-              },
-              ...c.ledger,
-            ];
-            const acc = computeCustomerAccounting({ ledger: nextLedger });
-            return {
-              ...c,
-              balance: acc.netBalance,
-              ledger: nextLedger,
-            };
-          });
-        }
-      }
-
       const billItems = cart.map((c) => {
         const cleanTotal = roundCurrency(c.total);
         const itemProfit = Math.round(cleanTotal - c.costPrice * c.qty);
@@ -576,6 +644,13 @@ export default function App() {
         };
       });
 
+      const targetCustomer = activeCustId
+        ? currentState.customers.find((c) => c.id === activeCustId) || null
+        : null;
+
+      const customerName = targetCustomer ? targetCustomer.name : 'Walk-in Customer';
+      const billCustId = targetCustomer ? targetCustomer.id : null;
+
       const newBill: Bill = {
         id: billId,
         date: nowIso,
@@ -583,9 +658,93 @@ export default function App() {
         customerName,
         customerId: billCustId,
         total,
+        paidAmount,
         totalProfit: billItems.reduce((sum, it) => sum + (it.profit || 0), 0),
         items: billItems,
       };
+
+      let nextCustomers = currentState.customers;
+      let createdAttachment: LedgerAttachment | null = null;
+
+      if (targetCustomer) {
+        const billEntryId = `l_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const attachmentId = `att_${billEntryId}`;
+
+        const billLedgerEntry: LedgerEntry = {
+          id: billEntryId,
+          type: 'bill',
+          date: nowIso,
+          amount: total,
+          billId,
+          entrySource: 'pos_bill',
+          attachmentId,
+          attachmentType: 'AUTO_RECEIPT',
+          items: cart.map((ci) => ({
+            name: ci.name,
+            qtyLabel: ci.qtyLabel,
+            total: roundCurrency(ci.total),
+          })),
+        };
+
+        const addedEntries: LedgerEntry[] = [];
+        if (paidAmount > 0) {
+          addedEntries.push({
+            id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            type: 'payment',
+            date: nowIso,
+            amount: paidAmount,
+            billId,
+            entrySource: 'payment',
+            note:
+              paymentMode === 'Udhar'
+                ? `Cash paid with Bill #${billId}`
+                : `${paymentMode} paid · Bill #${billId}`,
+          });
+        }
+        addedEntries.push(billLedgerEntry);
+
+        const nextLedger = [...addedEntries, ...targetCustomer.ledger];
+        const acc = computeCustomerAccounting({ ledger: nextLedger });
+        const updatedTargetSnapshot: Customer = {
+          ...targetCustomer,
+          balance: acc.netBalance,
+          ledger: nextLedger,
+        };
+
+        // Generate unified digital receipt and permanently attach it to this transaction
+        try {
+          const receiptArtifact = generateReceiptCanvasData({
+            shopName: currentState.shopName || '',
+            bill: newBill,
+            customer: updatedTargetSnapshot,
+          });
+          createdAttachment = {
+            id: attachmentId,
+            customerId: targetCustomer.id,
+            transactionId: billEntryId,
+            billId,
+            type: 'AUTO_RECEIPT',
+            mimeType: receiptArtifact.mimeType,
+            dataUrl: receiptArtifact.dataUrl,
+            width: receiptArtifact.width,
+            height: receiptArtifact.height,
+            createdAt: nowIso,
+            syncStatus: 'pending',
+          };
+        } catch {
+          // Receipt modal will still generate on demand if canvas allocation fails
+        }
+
+        nextCustomers = currentState.customers.map((c) =>
+          c.id === targetCustomer.id ? updatedTargetSnapshot : c
+        );
+      }
+
+      if (createdAttachment) {
+        const att = createdAttachment;
+        setAttachmentMap((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: att }));
+        void saveAttachmentNonOverwriting(att);
+      }
 
       const nextState: KiranaAppState = {
         ...currentState,
@@ -596,6 +755,7 @@ export default function App() {
 
       persistState(nextState, true);
       setCart([]);
+      setPartialPaidInput('');
       setMobileCartOpen(false);
       setActiveReceipt(newBill);
       showToast(offline ? 'Bill saved locally (Offline)' : 'Bill saved & syncing!');
@@ -667,6 +827,99 @@ export default function App() {
     showToast(`Payment Rs. ${cleanAmt.toLocaleString()} recorded`);
   };
 
+  const handleSaveManualUdhar = async (
+    customerId: string,
+    amount: number,
+    image: CompressedUploadResult
+  ) => {
+    const cleanAmt = roundCurrency(amount);
+    if (!Number.isFinite(amount) || cleanAmt <= 0 || !image?.dataUrl) {
+      showToast('Valid handwritten bill image and positive amount are required');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const entryId = `mu_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const attachmentId = `att_${entryId}`;
+
+    const manualAttachment: LedgerAttachment = {
+      id: attachmentId,
+      customerId,
+      transactionId: entryId,
+      type: 'MANUAL_UDHAR_BILL',
+      mimeType: image.mimeType,
+      dataUrl: image.dataUrl,
+      width: image.width,
+      height: image.height,
+      createdAt: nowIso,
+      syncStatus: 'pending',
+    };
+
+    await saveAttachmentNonOverwriting(manualAttachment);
+    setAttachmentMap((prev) =>
+      prev[manualAttachment.id] ? prev : { ...prev, [manualAttachment.id]: manualAttachment }
+    );
+
+    const nextCustomers = stateRef.current.customers.map((c) => {
+      if (c.id !== customerId) return c;
+      const manualEntry: LedgerEntry = {
+        id: entryId,
+        type: 'bill',
+        date: nowIso,
+        amount: cleanAmt,
+        note: 'Manual handwritten Udhar bill',
+        entrySource: 'manual_udhar',
+        attachmentId,
+        attachmentType: 'MANUAL_UDHAR_BILL',
+      };
+      const nextLedger = [manualEntry, ...c.ledger];
+      const acc = computeCustomerAccounting({ ledger: nextLedger });
+      return {
+        ...c,
+        balance: acc.netBalance,
+        ledger: nextLedger,
+      };
+    });
+
+    persistState({ ...stateRef.current, customers: nextCustomers }, true);
+    showToast(`Manual Udhar bill Rs. ${cleanAmt.toLocaleString()} saved`);
+  };
+
+  const handleOpenAttachmentPreview = async (params: {
+    attachmentId: string;
+    title: string;
+    subtitle?: string;
+    amountLabel?: string;
+  }) => {
+    const { attachmentId, title, subtitle, amountLabel } = params;
+    let found: LedgerAttachment | null =
+      attachmentMap[attachmentId] || (await getAttachmentById(attachmentId));
+
+    if (!found && !offline) {
+      try {
+        found = await fetchAttachmentFromCloud(stateRef.current, attachmentId);
+        if (found) {
+          await saveAttachmentNonOverwriting(found);
+          setAttachmentMap((prev) => ({ ...prev, [found!.id]: found! }));
+        }
+      } catch {
+        found = null;
+      }
+    }
+
+    if (!found) {
+      showToast('Attached bill image not available locally yet');
+      return;
+    }
+
+    setPreviewAttachmentState({
+      attachment: found,
+      title,
+      subtitle,
+      amountLabel,
+    });
+  };
+
   const consumeValidProof = (
     action: 'clear-khata' | 'delete-customer' | 'clear-all-data',
     customerId: string,
@@ -701,9 +954,17 @@ export default function App() {
         // still proceed locally and mark pending sync
       }
     }
+    void deleteAttachmentsForCustomer(customerId);
+    setAttachmentMap((prev) => {
+      const next: Record<string, LedgerAttachment> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.customerId !== customerId) next[k] = v;
+      }
+      return next;
+    });
     const nextCustomers = stateRef.current.customers.filter((c) => c.id !== customerId);
     if (selectedCustomerId === customerId) {
-      setSelectedCustomerId(nextCustomers[0]?.id || '');
+      setSelectedCustomerId('');
     }
     persistState({ ...stateRef.current, customers: nextCustomers }, true);
     showToast('Customer deleted');
@@ -722,6 +983,14 @@ export default function App() {
         // fall back to sync queue
       }
     }
+    void deleteAttachmentsForCustomer(customerId);
+    setAttachmentMap((prev) => {
+      const next: Record<string, LedgerAttachment> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.customerId !== customerId) next[k] = v;
+      }
+      return next;
+    });
     const nextCustomers = stateRef.current.customers.map((c) =>
       c.id === customerId
         ? {
@@ -742,9 +1011,12 @@ export default function App() {
     }
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(LEGACY_STORAGE_KEY);
+    void clearAllAttachmentsStorage();
+    setAttachmentMap({});
     const fresh = createEmptyStoreState();
     saveToLocal(fresh);
     setCart([]);
+    setPartialPaidInput('');
     setSelectedCustomerId('');
     setIsAppLocked(false);
     showToast('All store data erased');
@@ -1189,11 +1461,16 @@ export default function App() {
                 customers={state.customers}
                 paymentMode={paymentMode}
                 selectedCustomerId={selectedCustomerId}
-                onPaymentModeChange={setPaymentMode}
+                partialPaidInput={partialPaidInput}
+                onPaymentModeChange={handlePaymentModeChange}
                 onCustomerChange={setSelectedCustomerId}
+                onPartialPaidChange={setPartialPaidInput}
                 onRemoveItem={handleRemoveCartItem}
                 onAdjustPackedQty={handleAdjustPackedQty}
-                onClearCart={() => setCart([])}
+                onClearCart={() => {
+                  setCart([]);
+                  setPartialPaidInput('');
+                }}
                 onOpenNewCustomer={() => setNewCustomerContext('cart')}
                 onFinalizeBill={handleFinalizeBill}
               />
@@ -1211,8 +1488,11 @@ export default function App() {
             pendingSync={state.pendingSync}
             compact={isCompact}
             securityConfigured={securityConfigured}
+            attachmentMap={attachmentMap}
             onOpenNewCustomer={() => setNewCustomerContext('khata')}
             onReceivePayment={handleReceivePayment}
+            onSaveManualUdhar={handleSaveManualUdhar}
+            onOpenAttachmentPreview={handleOpenAttachmentPreview}
             onUpdateCustomer={handleUpdateCustomer}
             onRequestDeleteCustomer={handleRequestDeleteCustomer}
             onRequestClearKhata={handleRequestClearKhata}
@@ -1354,12 +1634,15 @@ export default function App() {
               customers={state.customers}
               paymentMode={paymentMode}
               selectedCustomerId={selectedCustomerId}
-              onPaymentModeChange={setPaymentMode}
+              partialPaidInput={partialPaidInput}
+              onPaymentModeChange={handlePaymentModeChange}
               onCustomerChange={setSelectedCustomerId}
+              onPartialPaidChange={setPartialPaidInput}
               onRemoveItem={handleRemoveCartItem}
               onAdjustPackedQty={handleAdjustPackedQty}
               onClearCart={() => {
                 setCart([]);
+                setPartialPaidInput('');
                 setMobileCartOpen(false);
               }}
               onOpenNewCustomer={() => setNewCustomerContext('cart')}
@@ -1395,6 +1678,19 @@ export default function App() {
           bill={activeReceipt}
           customer={receiptCustomer}
           onClose={() => setActiveReceipt(null)}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Ledger Receipt / Handwritten Bill Full Preview Modal */}
+      {previewAttachmentState && (
+        <AttachmentPreviewModal
+          attachment={previewAttachmentState.attachment}
+          title={previewAttachmentState.title}
+          subtitle={previewAttachmentState.subtitle}
+          amountLabel={previewAttachmentState.amountLabel}
+          onClose={() => setPreviewAttachmentState(null)}
+          onNotify={showToast}
         />
       )}
 

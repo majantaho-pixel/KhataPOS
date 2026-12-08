@@ -10,10 +10,14 @@ import {
   deleteCustomerTx,
   getOrCreateCustomerShareToken,
   getPublicLedgerByToken,
+  getStoreAttachmentById,
+  listStoreAttachmentsForCustomer,
   revokeCustomerShareTokens,
   syncExistingStore,
+  upsertAttachmentsForStoreTx,
   verifyStoreSecret,
 } from './server/db.ts';
+import type { LedgerAttachment } from './src/types.ts';
 import { renderRevokedPortalHtml, renderSharedLedgerHtml } from './server/portalHtml.ts';
 import { computeLedgerAccounting } from './src/utils/ledgerAccounting.ts';
 
@@ -114,6 +118,7 @@ function isValidSyncBody(body: unknown): body is {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api/attachments/sync', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '5mb' }));
 
   app.use((req, res, next) => {
@@ -308,6 +313,116 @@ async function startServer() {
       return;
     }
     res.json({ ok: true });
+  });
+
+  // Private authenticated sync for digital receipts & manual handwritten Udhar bill photos
+  app.post('/api/attachments/sync', (req, res) => {
+    const { storeId, syncSecret } = extractStoreAuth(req);
+    if (!verifyStoreSecret(storeId, syncSecret)) {
+      res.status(401).json({ error: 'Unauthorized store request' });
+      return;
+    }
+
+    const rawList = req.body?.attachments;
+    if (!Array.isArray(rawList) || rawList.length > 50) {
+      res.status(400).json({ error: 'Invalid attachments sync batch' });
+      return;
+    }
+
+    const validDataUrlRe = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+    const cleaned: LedgerAttachment[] = [];
+
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') {
+        res.status(400).json({ error: 'Malformed attachment record' });
+        return;
+      }
+      const id = String(item.id || '').trim();
+      const customerId = String(item.customerId || '').trim();
+      const transactionId = String(item.transactionId || '').trim();
+      const type = item.type;
+      const mimeType = String(item.mimeType || 'image/jpeg').trim();
+      const dataUrl = String(item.dataUrl || '').trim();
+
+      if (
+        !id ||
+        id.length > 128 ||
+        !customerId ||
+        customerId.length > 128 ||
+        !transactionId ||
+        transactionId.length > 128 ||
+        (type !== 'AUTO_RECEIPT' && type !== 'MANUAL_UDHAR_BILL') ||
+        !validDataUrlRe.test(dataUrl) ||
+        dataUrl.length > 4_000_000
+      ) {
+        res.status(400).json({ error: 'Invalid or oversized attachment payload' });
+        return;
+      }
+
+      cleaned.push({
+        id,
+        customerId,
+        transactionId,
+        billId: typeof item.billId === 'string' ? item.billId.trim().slice(0, 64) : undefined,
+        type,
+        mimeType,
+        dataUrl,
+        width: Number.isFinite(Number(item.width)) ? Math.round(Number(item.width)) : 0,
+        height: Number.isFinite(Number(item.height)) ? Math.round(Number(item.height)) : 0,
+        createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+        syncStatus: 'synced',
+      });
+    }
+
+    try {
+      const result = upsertAttachmentsForStoreTx(storeId, cleaned);
+      res.json({ ok: true, syncedIds: result.syncedIds, skippedIds: result.skippedIds });
+    } catch {
+      res.status(500).json({ error: 'Failed to store attachments' });
+    }
+  });
+
+  // Private authenticated single-attachment download (never exposed publicly)
+  app.get('/api/attachments/:attachmentId', (req, res) => {
+    const { storeId, syncSecret } = extractStoreAuth(req);
+    if (!verifyStoreSecret(storeId, syncSecret)) {
+      res.status(401).json({ error: 'Unauthorized store request' });
+      return;
+    }
+
+    const attachmentId = String(req.params.attachmentId || '').trim();
+    if (!attachmentId || attachmentId.length > 128) {
+      res.status(400).json({ error: 'Invalid attachment ID' });
+      return;
+    }
+
+    const attachment = getStoreAttachmentById(storeId, attachmentId);
+    if (!attachment) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ attachment });
+  });
+
+  // Private authenticated list of attachments for a specific store customer
+  app.get('/api/customers/:customerId/attachments', (req, res) => {
+    const { storeId, syncSecret } = extractStoreAuth(req);
+    if (!verifyStoreSecret(storeId, syncSecret)) {
+      res.status(401).json({ error: 'Unauthorized store request' });
+      return;
+    }
+
+    const customerId = String(req.params.customerId || '').trim();
+    if (!customerId || customerId.length > 128) {
+      res.status(400).json({ error: 'Invalid customer ID' });
+      return;
+    }
+
+    const attachments = listStoreAttachmentsForCustomer(storeId, customerId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ attachments });
   });
 
   // Public JSON API for shared customer ledger (strictly single-customer read-only)

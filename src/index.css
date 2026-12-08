@@ -19,19 +19,47 @@
 }
 
 @media print {
+  html,
   body {
     background: #ffffff !important;
+    height: auto !important;
+    overflow: visible !important;
   }
   .no-print {
     display: none !important;
+  }
+  .print-modal-root {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
   }
   .print-only-receipt {
     position: static !important;
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
     width: 100% !important;
     padding: 0 !important;
-    margin: 0 !important;
+    margin: 0 auto !important;
+    background: #ffffff !important;
+  }
+  .print-receipt-image {
+    width: 100% !important;
+    max-width: 560px !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    border: none !important;
+    border-radius: 0 !important;
+    display: block !important;
+    page-break-inside: avoid;
   }
 }

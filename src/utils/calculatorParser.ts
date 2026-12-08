@@ -22,10 +22,15 @@ export function normalizeCalcInput(raw: string): string {
     .replace(/\s+/g, '');
 }
 
+export function cleanFloatPrecision(value: number): number {
+  if (!Number.isFinite(value)) return value;
+  if (Object.is(value, -0) || Math.abs(value) < 1e-13) return 0;
+  return Number(value.toPrecision(12));
+}
+
 export function formatCalculatorNumber(value: number): string {
   if (!Number.isFinite(value)) return 'Error';
-  // Clean floating point representation noise (e.g. 0.1 + 0.2 = 0.30000000000000004)
-  const cleaned = Object.is(value, -0) ? 0 : Number(value.toPrecision(12));
+  const cleaned = cleanFloatPrecision(value);
   if (Math.abs(cleaned) >= 1e12 || (Math.abs(cleaned) > 0 && Math.abs(cleaned) < 1e-7)) {
     return cleaned.toExponential(6).replace(/\.?0+e/, 'e');
   }
@@ -36,8 +41,7 @@ export function formatCalculatorNumber(value: number): string {
 
 export function formatCalculatorRawValue(value: number): string {
   if (!Number.isFinite(value)) return '';
-  const cleaned = Object.is(value, -0) ? 0 : Number(value.toPrecision(12));
-  return String(cleaned);
+  return String(cleanFloatPrecision(value));
 }
 
 function tokenizeExpression(expr: string): { ok: true; tokens: CalcToken[] } | { ok: false; error: string } {
@@ -147,6 +151,11 @@ function tokenizeExpression(expr: string): { ok: true; tokens: CalcToken[] } | {
   return { ok: true, tokens };
 }
 
+interface TermResult {
+  value: number;
+  isPercentTerm: boolean;
+}
+
 export function evaluateCalculatorExpression(expr: string): CalculatorEvalResult {
   const tokRes = tokenizeExpression(expr);
   if (!tokRes.ok) {
@@ -164,13 +173,17 @@ export function evaluateCalculatorExpression(expr: string): CalculatorEvalResult
   };
 
   const parseExpression = (): number => {
-    let left = parseTerm();
+    let left = parseTerm().value;
     while (true) {
       const next = peek();
       if (next?.type === 'op' && (next.value === '+' || next.value === '-')) {
         consume();
         const right = parseTerm();
-        left = next.value === '+' ? left + right : left - right;
+        // Shopkeeper / POS percentage behavior:
+        // "1000 - 15%" => 1000 - (1000 * 0.15) = 850
+        // "1000 + 10%" => 1000 + (1000 * 0.10) = 1100
+        const delta = right.isPercentTerm ? cleanFloatPrecision(left * right.value) : right.value;
+        left = cleanFloatPrecision(next.value === '+' ? left + delta : left - delta);
         if (!Number.isFinite(left) || Math.abs(left) > MAX_MAGNITUDE) {
           throw new Error('Number too large');
         }
@@ -181,20 +194,24 @@ export function evaluateCalculatorExpression(expr: string): CalculatorEvalResult
     return left;
   };
 
-  const parseTerm = (): number => {
-    let left = parseUnary();
+  const parseTerm = (): TermResult => {
+    const first = parseUnary();
+    let left = first.value;
+    let isPercentTerm = first.isPercentTerm;
+
     while (true) {
       const next = peek();
       if (next?.type === 'op' && (next.value === '*' || next.value === '/')) {
         consume();
-        const right = parseUnary();
+        isPercentTerm = false;
+        const right = parseUnary().value;
         if (next.value === '/') {
           if (right === 0) {
             throw new Error('Cannot divide by zero');
           }
-          left = left / right;
+          left = cleanFloatPrecision(left / right);
         } else {
-          left = left * right;
+          left = cleanFloatPrecision(left * right);
         }
         if (!Number.isFinite(left) || Math.abs(left) > MAX_MAGNITUDE) {
           throw new Error('Number too large');
@@ -203,26 +220,31 @@ export function evaluateCalculatorExpression(expr: string): CalculatorEvalResult
         break;
       }
     }
-    return left;
+    return { value: left, isPercentTerm };
   };
 
-  const parseUnary = (): number => {
+  const parseUnary = (): TermResult => {
     const next = peek();
     if (next?.type === 'op' && (next.value === '+' || next.value === '-')) {
       consume();
-      const val = parseUnary();
-      return next.value === '-' ? -val : val;
+      const inner = parseUnary();
+      return {
+        value: next.value === '-' ? -inner.value : inner.value,
+        isPercentTerm: inner.isPercentTerm,
+      };
     }
     return parsePostfix();
   };
 
-  const parsePostfix = (): number => {
+  const parsePostfix = (): TermResult => {
     let val = parsePrimary();
+    let isPercentTerm = false;
     while (peek()?.type === 'percent') {
       consume();
-      val = val / 100;
+      val = cleanFloatPrecision(val / 100);
+      isPercentTerm = true;
     }
-    return val;
+    return { value: val, isPercentTerm };
   };
 
   const parsePrimary = (): number => {
@@ -252,9 +274,7 @@ export function evaluateCalculatorExpression(expr: string): CalculatorEvalResult
     if (!Number.isFinite(rawValue) || Math.abs(rawValue) > MAX_MAGNITUDE) {
       return { ok: false, error: 'Result out of range' };
     }
-    const cleanValue = Object.is(rawValue, -0)
-      ? 0
-      : Number(rawValue.toPrecision(12));
+    const cleanValue = cleanFloatPrecision(rawValue);
     return {
       ok: true,
       value: cleanValue,
